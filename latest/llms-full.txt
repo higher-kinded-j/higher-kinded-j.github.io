@@ -9574,7 +9574,11 @@ WriterPath<List<String>, String> formatted = computation.map(n -> "Value: " + n)
 
 // Add to log
 WriterPath<List<String>, Integer> withExtra =
-    computation.listen(List.of("Extra info"));
+    computation.tell(List.of("Extra info"));
+
+// Read the log beside the value (log unchanged)
+WriterPath<List<String>, Pair<Integer, List<String>>> listened =
+    withExtra.listen();
 
 // Chain with log accumulation
 WriterPath<List<String>, Result> pipeline =
@@ -9607,10 +9611,10 @@ List<String> log = computation.written();
 - Accumulating metrics or statistics
 - Collecting warnings or diagnostics alongside computation
 - Any scenario where output should aggregate, not replace
+- A later step needs the log so far: `listen()` pairs it with the value, and the next `via` reads the pair
 
 `WriterPath` is wrong when:
 - Output should replace previous output: use `WithStatePath`
-- You need to read accumulated output mid-computation: use `WithStatePath`
 - Output goes to external systems: use `IOPath`
 - The computation can also fail and the warnings share that failure channel: use [`EitherOrBothPath`](path_either_or_both.md) (a `WriterPath` always succeeds; an `EitherOrBoth` can be `Left`, `Right`, or `Both`)
 
@@ -79393,6 +79397,8 @@ A `Writer` refuses a `null` log or result, so `Writer.of(null, value)`, `Writer.
 | `bimap(onLog, onValue)` | Changes the log and the result together |
 | `run()`, `exec()` | Give the result, or the log |
 | `writerPath.via(f)`, `then(next)`, `zipWith(other, f)` | Chain, sequence or combine `WriterPath` steps, joining their logs with the first path's entries first |
+| `writerPath.tell(log)` | Appends `log`, and keeps the result |
+| `writerPath.listen()` | Pairs the result with the log, and leaves the log as it is |
 | `writerPath.censor(f)` | Rewrites the whole log with `f` |
 | `writerPath.run()`, `value()`, `written()` | Give the `Writer`, the result, or the log |
 
@@ -94053,9 +94059,9 @@ Two shapes are left to you:
 
 ### 0.7.0 deprecation migration {#070-deprecation-migration}
 
-Rewrites call sites of APIs deprecated in 0.6.0 for removal in 0.7.0 to their replacements. `parCollect` gives the list `toList()` gives: a stream is read one pull at a time, so it runs nothing in parallel, and [Parallel Operations](../monads/vstream_parallel.md) shows where parallel work goes instead. `foldFailureFirst` on `Try` and `TryPath` becomes `fold`, which from 0.6.0 takes the same two functions in the same order. Each use of the effect package's `NaturalTransformation` becomes `Natural`, which it extends, and which `GenericPath.mapK`, `foldMap` and `foldMapKind` take.
+Rewrites call sites of APIs deprecated in 0.6.0 for removal in 0.7.0 to their replacements. `parCollect` gives the list `toList()` gives: a stream is read one pull at a time, so it runs nothing in parallel, and [Parallel Operations](../monads/vstream_parallel.md) shows where parallel work goes instead. `foldFailureFirst` on `Try` and `TryPath` becomes `fold`, which from 0.6.0 takes the same two functions in the same order. Each use of the effect package's `NaturalTransformation` becomes `Natural`, which it extends, and which `GenericPath.mapK`, `foldMap` and `foldMapKind` take. `WriterPath.listen(log)`, which appends to the log, becomes `tell(log)`, which appends the same log.
 
-Run it while your build is on 0.6.x, with `hkj-openrewrite` 0.6.x on the rewrite classpath, since 0.7.0 removes the methods and the type it matches. `toList()` compiles against 0.4.x and later, so the rewritten code builds on the release you are on. `RenameTryFoldFailureFirst` renames each call and method reference, only in a file whose `foldFailureFirst` is deprecated, as it is from 0.6.0. Before that, `fold` is missing (0.5.x) or takes the success function first (0.4.x), so it changes nothing there. The rewritten `Natural` code builds on 0.6.x, where `mapK` takes a `Natural` and `VStreamTransformations` returns one.
+Run it while your build is on 0.6.x, with `hkj-openrewrite` 0.6.x on the rewrite classpath, since 0.7.0 removes the methods and the type it matches. `toList()` compiles against 0.4.x and later, so the rewritten code builds on the release you are on. `RenameTryFoldFailureFirst` renames each call and method reference, only in a file whose `foldFailureFirst` is deprecated, as it is from 0.6.0. Before that, `fold` is missing (0.5.x) or takes the success function first (0.4.x), so it changes nothing there. The rewritten `Natural` code builds on 0.6.x, where `mapK` takes a `Natural` and `VStreamTransformations` returns one, and the rewritten `tell(log)` builds there too.
 
 | Recipe | Change |
 |--------|--------|
@@ -94063,6 +94069,7 @@ Run it while your build is on 0.6.x, with `hkj-openrewrite` 0.6.x on the rewrite
 | `org.higherkindedj.openrewrite.ReplaceParCollectWithToListRecipe` | `VStreamPar.parCollect(stream, n)` becomes `stream.toList()`, and `path.parCollect(n)` and `PathOps.parCollectVStream(path, n)` become `path.toList()`. A stream that binds less tightly than a method call, such as `first ? a : b`, is put in parentheses |
 | `org.higherkindedj.openrewrite.RenameTryFoldFailureFirst` | `foldFailureFirst(failureMapper, successMapper)` on a `Try` or a `TryPath` becomes `fold(failureMapper, successMapper)`; the arguments stay where they are. A method reference such as `t::foldFailureFirst` becomes `t::fold` |
 | `org.higherkindedj.openrewrite.ReplaceNaturalTransformationWithNatural` | Each use of `org.higherkindedj.hkt.effect.NaturalTransformation` becomes `org.higherkindedj.hkt.Natural`; `FreePath.foldMapWith` becomes `foldMap`, and `FreeApPath.foldMapWith` becomes `foldMapKind` |
+| `org.higherkindedj.openrewrite.RenameWriterPathListenToTell` | `WriterPath.listen(log)` becomes `tell(log)`. A method reference such as `path::listen` becomes `path::tell`. `listen()`, with no argument, is left alone |
 
 The type change leaves one shape to you: a class that implements `NaturalTransformation` and overrides its `andThen` or `compose`, or a method overloaded for both types. The rewrite gives a clash that does not compile, since `Natural`'s methods bound the witness by `WitnessArity<?>`. Drop the override, or write the `Natural` signature, `<H extends WitnessArity<?>> Natural<F, H> andThen(Natural<G, H> after)`.
 
@@ -102130,7 +102137,7 @@ VTask<Either<OrderError, OrderResult>> carrier = process(req).run();    // run i
 
 **Factories:** `Path.writer(writer, monoid)`, `Path.writerPure(value, monoid)` and `Path.tell(log, monoid)`.
 
-**Operations:** `map` and `via`; `censor(f)` rewrites the log, and `listen(additionalLog)` appends to it. `value()` and `written()` read the two parts, and `run()` returns the `Writer`.
+**Operations:** `map` and `via`; `tell(log)` appends to the log, `censor(f)` rewrites it, and `listen()` pairs the value with it, as `MonadWriter.listen` does. `value()` and `written()` read the two parts, and `run()` returns the `Writer`.
 
 **Related:** [WriterPath documentation](../effect/advanced_effects.md#writerpath-accumulating-output), [Path](#path), [Writer](data-effects.md#writer), [Monoid](type-classes.md#monoid), [Writer Documentation](../monads/writer_monad.md)
 
@@ -103403,6 +103410,7 @@ Each of these compiles with javac's `[removal]` warning, which fails a `-Werror`
 | `NaturalTransformation<F, G>`, in `org.higherkindedj.hkt.effect` | 0.6.0 | `Natural<F, G>`, which it extends | `ReplaceNaturalTransformationWithNatural` |
 | `FreePath.foldMapWith(interpreter, monad)` | 0.6.0 | `foldMap(interpreter, monad)` | `ReplaceNaturalTransformationWithNatural` |
 | `FreeApPath.foldMapWith(interpreter, applicative)` | 0.6.0 | `foldMapKind(interpreter, applicative)` | `ReplaceNaturalTransformationWithNatural` |
+| `WriterPath.listen(log)` | 0.6.0 | `tell(log)`, which appends the same log. `listen()` reads the log, as `MonadWriter.listen` does | `RenameWriterPathListenToTell` |
 | `ProcessorUtils.typeNameOf`, `resolvedTypeNameOf` and `typeVariableOf(parameter, targetPackage)`, in their forms that take no `Elements` | 0.6.0 | The same call with the round's `Elements` first, from `context.elements()` in a generator. In a generator, `context.typeNameOf(type)` replaces `typeNameOf(type, targetPackage)` | By hand |
 | `ProcessorUtils.typeVariableOf(parameter)` | 0.6.0 | `typeVariableOf(elements, parameter, targetPackage)` | By hand |
 | `TraversableGenerator.generateModifyF(component, recordClassName, allComponents, targetPackage)`, with the built-in generators' final forms of it | 0.6.0 | The `GenerationContext` form, naming each type with `context.typeNameOf(type)`; `context.targetPackage()` is the same package | By hand |
@@ -103701,6 +103709,7 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 - **A `fromPublisher` stream can be read again, and asks only for what it can hold** ([#1442](https://github.com/higher-kinded-j/higher-kinded-j/pull/1442)). It subscribed once, when built, so a second read waited for ever, and asked for more as each element arrived, however full its buffer. Each run now subscribes at its first pull, and asks for one more per element taken. See [Publisher to VStream](../monads/vstream_advanced.md#publisher-to-vstream).
 - **A long `State` chain built with `map` or `ap` no longer overflows the stack** ([#1448](https://github.com/higher-kinded-j/higher-kinded-j/pull/1448)). Each `map` and `ap` step called the step before it, as `WithStatePath`'s `peek`, `zipWith`, `zipWith3` and `then` did, so tens of thousands of them threw `StackOverflowError`. They now run in the loop `flatMap` already used. See [State](../monads/state_monad.md).
 - **`Natural` is the library's one natural-transformation type** ([#1455](https://github.com/higher-kinded-j/higher-kinded-j/pull/1455)). `GenericPath.mapK` takes a `Natural`, and `VStreamTransformations` gives `Natural`s. The effect package's `NaturalTransformation` now extends `Natural`, and is deprecated for removal in 0.7.0 with `FreePath.foldMapWith` and `FreeApPath.foldMapWith`. The `MigrateDeprecationsTo0_7_0` recipe rewrites each use. See [Deprecated for removal in 0.7.0](#deprecated).
+- **`WriterPath.listen()` reads the log, as `MonadWriter.listen` does, and `tell(log)` appends to it** ([#1450](https://github.com/higher-kinded-j/higher-kinded-j/issues/1450)). `listen()` pairs the value with the log, and leaves the log as it is. `listen(log)`, which appended, is deprecated for removal in 0.7.0, and the `MigrateDeprecationsTo0_7_0` recipe renames each call to `tell(log)`. See [Writer](../monads/writer_monad.md#methods) and [Deprecated for removal in 0.7.0](#deprecated).
 - **A `VStream` terminal operation stops at an interrupt** ([#1428](https://github.com/higher-kinded-j/higher-kinded-j/issues/1428)). `toList`, `fold`, `drain` and the others did not check between pulls, so neither a timeout nor a cancelled `Scope` could stop a stream whose pulls never block. Each now fails with an `InterruptedException` and closes what it has read, so the finalisers there run. See [Running a stream](../monads/vstream.md#running-a-stream).
 - **Stopping one run of a shared `VStream` leaves its other runs alone** ([#1461](https://github.com/higher-kinded-j/higher-kinded-j/issues/1461)). A `take(0)`, a failed first pull or a `close()` on a stream another thread was reading released that thread's `bracket` resource, ran its `onFinalize` finaliser, or stopped its `merge`, `fromPublisher` or `parEvalMapUnordered`. Each run now closes only what it opened. See [`bracket` opens and closes](../monads/vstream_resources.md#bracket-opens-and-closes).
 - **`VStream.fromStream` closes the Java `Stream` it reads** ([#1029](https://github.com/higher-kinded-j/higher-kinded-j/issues/1029)). It read the stream through its iterator and never closed it, so its `onClose` handlers never ran, and a `Files.lines` file stayed open. The `VStream` now closes it when a run that has pulled it ends, fails or stops early. See [A file, a line at a time](../monads/vstream_resources.md#a-file-a-line-at-a-time).
@@ -103904,6 +103913,7 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 | Effect Paths | A `@Handles` interpreter or `@ComposeEffects` record naming a type another processor writes. The processor passed over it, and now checks it once that type exists, as if written by hand. An interpreter that misses a handler fails with `No handler for operation`, and under `-Werror` one with a handler that matches no operation fails with `doesn't match any operation`. A component naming a type without `@EffectAlgebra` fails with `is not annotated @EffectAlgebra`. In Gradle's incremental build, an effect algebra another processor writes, which a class file names, is refused instead, as [Incremental compilation](../tooling/manual_setup.md#incremental-compilation) says | Do what the message asks: add or remove the handler, or name an effect algebra. For that refusal, build from clean or declare the algebra in source | [#1614](https://github.com/higher-kinded-j/higher-kinded-j/issues/1614), [#1622](https://github.com/higher-kinded-j/higher-kinded-j/issues/1622) |
 | Effect Paths | A `@GeneratePathBridge` interface extending a type another processor writes. The bridge left out the `@PathVia` methods that type declares. It now bridges and checks them as if written by hand, so one it refuses, such as one naming a raw type, fails the build. In Gradle's incremental build, where a class file names that type, the interface is refused instead, whatever that type declares, as [Incremental compilation](../tooling/manual_setup.md#incremental-compilation) says | Do what the message asks. For that refusal, build from clean, or declare the supertype in source | [#1623](https://github.com/higher-kinded-j/higher-kinded-j/issues/1623) |
 | Effect Paths | Code that keeps a `VStreamTransformations` result as a `NaturalTransformation`, such as `NaturalTransformation<ListKind.Witness, VStreamKind.Witness> nt = VStreamTransformations.listToVStream()` | Declare it `Natural`, as the `MigrateDeprecationsTo0_7_0` recipe does | [#1455](https://github.com/higher-kinded-j/higher-kinded-j/pull/1455) |
+| Effect Paths | A method reference to `listen` on a `WriterPath`, such as `path::listen`, passed where only the reference could give its parameter types, as to a generic method, or to a method overloaded for a `Supplier` and a `Function`. `WriterPath` now has `listen()` as well as `listen(log)` | Give the reference a target type, as in `Function<List<String>, WriterPath<List<String>, Integer>> append = path::tell`, or write a lambda that names its parameter's type, `(List<String> log) -> path.tell(log)` | [#1450](https://github.com/higher-kinded-j/higher-kinded-j/issues/1450) |
 | Mapping | A `@Nullable` value that `build`, or a plain merge, hands where it cannot be taken. That is a component copied into a site declared non-null, or handed to a leaf, a nested spec, a lifted container, an `Optional` leg, a flattened group, a oneof, a `@Singular` method, a getter-only list or a protobuf-java setter. It is also an element or map key, or one inside a key, copied, converted or passed through where it cannot be taken, and a type argument a nested spec takes, or builds into a wire site, that rules it out. A type argument counts as the spec writes it | Mark the site `@Nullable`, hold a nullable component as an `Optional` the bridge carries, add `ignoreNullCollections = true` to a `@Singular`, let the nested spec's types take the `null`, or declare the source non-null | [#1431](https://github.com/higher-kinded-j/higher-kinded-j/issues/1431), [#1503](https://github.com/higher-kinded-j/higher-kinded-j/issues/1503), [#1525](https://github.com/higher-kinded-j/higher-kinded-j/issues/1525) |
 | Mapping | A call to `asIso()` or `asLens()` on a record mapping whose wire declares a component, or its elements, map keys or what a key holds, `@Nullable` where the domain declares them non-null. The method is no longer generated | Call `asValidatedPrism()` in place of `asIso()`, or `patch(domain, wire)` in place of `asLens()`: each reports the `null` as a located error. Or give the pair one nullness | [#1501](https://github.com/higher-kinded-j/higher-kinded-j/issues/1501), [#1515](https://github.com/higher-kinded-j/higher-kinded-j/issues/1515), [#1525](https://github.com/higher-kinded-j/higher-kinded-j/issues/1525) |
 | Spring | An `@HkjHttpClient` method whose error type is `Void`, as in `EitherPath<Void, T>` or `VTaskPath<Either<Void, T>>`, or an `@OnStatus(error = Void.class)` on a method whose error type is `Object` | Replace `Void` with `org.higherkindedj.hkt.Unit`. The default decoder then reads no error body and gives `Left(Unit.INSTANCE)` | [#1536](https://github.com/higher-kinded-j/higher-kinded-j/issues/1536) |
@@ -103929,6 +103939,7 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 | `NaturalTransformation<F, G>`, in `org.higherkindedj.hkt.effect` | `Natural<F, G>`, which it extends | `ReplaceNaturalTransformationWithNatural`, in `MigrateDeprecationsTo0_7_0` |
 | `FreePath.foldMapWith(interpreter, monad)` | `foldMap(interpreter, monad)` | `ReplaceNaturalTransformationWithNatural` |
 | `FreeApPath.foldMapWith(interpreter, applicative)` | `foldMapKind(interpreter, applicative)` | `ReplaceNaturalTransformationWithNatural` |
+| `WriterPath.listen(log)` | `tell(log)`, which appends the same log. `listen()` reads the log, as `MonadWriter.listen` does | `RenameWriterPathListenToTell`, in `MigrateDeprecationsTo0_7_0` |
 | `ProcessorUtils.typeNameOf`, `resolvedTypeNameOf` and `typeVariableOf(parameter, targetPackage)`, in their forms that take no `Elements` | The same call with the round's `Elements` first, from `context.elements()` in a generator. In a generator, `context.typeNameOf(type)` replaces `typeNameOf(type, targetPackage)` | By hand |
 | `ProcessorUtils.typeVariableOf(parameter)` | `typeVariableOf(elements, parameter, targetPackage)` | By hand |
 | `TraversableGenerator.generateModifyF(component, recordClassName, allComponents, targetPackage)`, with the built-in generators' final forms of it | The `GenerationContext` form, naming each type with `context.typeNameOf(type)`; `context.targetPackage()` is the same package | By hand |
