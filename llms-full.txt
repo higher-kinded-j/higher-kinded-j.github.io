@@ -20643,7 +20643,14 @@ The note names the path the field's method returns, which follows the field's [p
 
 ### Where a `@Nullable` counts {#where-a-nullable-counts}
 
-The processor reads each recognised annotation wherever its own `@Target` puts it: JSpecify's `TYPE_USE` on the component's type, JetBrains', AndroidX's and SpotBugs' on the accessor, JSR-305's and Jakarta's on the component itself. A nullable container widens through `.nullable()`, then its own step if it has one: `@Nullable List<T>` is `.nullable().each(EachInstances.listEach())`, so a null list has no elements. Position counts as Java defines it, so `String @Nullable []` is a nullable array, while `@Nullable String[]` and `List<@Nullable String>` annotate the elements.
+The processor reads a recognised annotation in either of two places:
+
+| Written on | Read from |
+|---|---|
+| The component | Wherever the annotation's own `@Target` puts it: the component, its type, the accessor or the backing field |
+| An accessor the record declares itself | The method, or the type it returns |
+
+A nullable container widens through `.nullable()`, then its own step if it has one: `@Nullable List<T>` is `.nullable().each(EachInstances.listEach())`, so a null list has no elements. Position counts as Java defines it, so `String @Nullable []` is a nullable array, while `@Nullable String[]` and `List<@Nullable String>` annotate the elements.
 
 Under a JSpecify checker such as NullAway, every optic and Focus path type takes a nullable focus. So a path typed `FocusPath<LegacyContact, @Nullable String>` checks, and its `.nullable()` is the non-null `AffinePath<LegacyContact, String>`. A read that hands the focus back in an `Optional` or a `Maybe`, such as `getOptional`, `preview` or `toMaybePath`, reads a null focus as absent, since neither can hold one. `toEitherPath` and `toTryPath` each have an overload that says what a null focus becomes, as [A focus that may be null](focus_effects.md#a-focus-that-may-be-null) shows. To focus an Effect Path through such a path, pass `path.nullable()` to the Effect Path's `focus`, with the error that overload takes.
 
@@ -27422,6 +27429,26 @@ Two limits follow from `Collection` being all the declaration says, and `Travers
 
 A component declared as some *other* `Collection` subtype (`Deque<Task>`, `SortedSet<Tag>`, `ArrayList<String>`) has no generator, and is not silently skipped: the processor reports a note on the component, naming the type nothing supports and what to do about it. A note rather than a warning, because the annotation has no per-component opt-out and a processor warning would fail a `-Werror` build with no way to answer it. See [Compiler Errors](compiler_errors.md#generatetraversals-no-traversal-was-generated-for-component-xy-of-type-dequet-a-note).
 
+#### Nullable Components {#nullable-components}
+
+A component declared `@Nullable` may hold no container at all. Its traversal reads a null container as an empty one: `getAll` returns an empty list, and `modify` hands the record back as it is.
+
+```java
+@GenerateTraversals
+record Bench(String coach, @Nullable List<Player> reserves) {}
+
+
+    Bench noReserves = new Bench("Ada", null);
+
+    // Nothing to read, and the record handed back as it was
+    List<Player> none = Traversals.getAll(BenchTraversals.reserves(), noReserves);
+    Bench same =
+        Traversals.modify(
+            BenchTraversals.reserves(), p -> new Player(p.name(), p.score() + 10), noReserves);
+```
+
+The processor writes a null check ahead of the generator's own code, so every container type gets it, a [generator plugin](../tooling/generator_plugins.md)'s included. So does a traversal `@ImportOptics` generates, for a record or [through `@ThroughField`](copy_strategies.md#reaching-into-collections-with-throughfield), and a fold from [`@GenerateFolds`](folds.md#step-1-generating-folds). A Focus path over the same component finds no elements either, since both read the same [six annotations](focus_navigation.md#nullable-handle-null-values), in the [positions that count](focus_navigation.md#where-a-nullable-counts). The processor does not read another library's `@Nullable`, such as Spring's, so it writes no null check for a component marked with one. The generator's own body then meets the null, and every built-in generator throws `NullPointerException` on it.
+
 ### Step 2: Composing a Deep Traversal
 
 Just like other optics, `Traversal`s can be composed with `andThen`. We can chain them together to create a single, deep traversal from the `League` all the way down to each player's `score`.
@@ -28517,6 +28544,8 @@ public record OrderHistory(List<Order> orders) {}
 
 This generates:
 * `OrderHistoryFolds.orders()` → `Fold<OrderHistory, Order>` (focuses on every order)
+
+A component declared with a recognised `@Nullable` that holds null has nothing to fold: `getAll` returns an empty list, and `foldMap` the monoid's empty value, as a [traversal](traversals.md#nullable-components) finds no elements there.
 
 The chapter's `Order` carries no `@GenerateFolds`, so the next steps build its fold with `Fold.of`, from a function that lists the targets: `Fold.of(Order::lines)` focuses on every line. `OrderTraversals.lines().asFold()` reaches the same lines through the traversal the cast generates.
 
@@ -38853,7 +38882,7 @@ Lens<Department, List<Employee>> staff = DepartmentLenses.staff();
 Traversal<Department, Employee> eachMember = DepartmentLenses.staffTraversal();
 ```
 
-An element type written as a wildcard is focused as the type it stands for, as `@GenerateTraversals` does: `List<? extends Employee>` gives a `Traversal<Department, Employee>`, and `List<?>` a `Traversal<Department, Object>`. See [Wildcard Element Types](traversals.md#wildcard-element-types).
+An element type written as a wildcard is focused as the type it stands for, as `@GenerateTraversals` does: `List<? extends Employee>` gives a `Traversal<Department, Employee>`, and `List<?>` a `Traversal<Department, Object>`. See [Wildcard Element Types](traversals.md#wildcard-element-types). A container field declared with a recognised `@Nullable` that holds null has no elements, as [Nullable Components](traversals.md#nullable-components) shows.
 
 ---
 
@@ -39591,6 +39620,8 @@ Order discounted =
         price -> price.subtract(new BigDecimal("5")),
         order);
 ```
+
+A field the spec's lens declares nullable with a recognised `@Nullable`, as in `Lens<Order, @Nullable List<LineItem>>`, or one whose getter the lens reads carries one, has no elements when it is null. The composition steps past the null with `Affines.nullable()` before the container's traversal, auto-detected or named, as a [record's traversal](traversals.md#nullable-components) does.
 
 ### `@ThroughField` Auto-Detection
 
@@ -46260,6 +46291,8 @@ In order of preference:
 4. **Build the path with `AffinePath.ofNullable(getter, setter)`** when there is no generated companion to start from.
 
 Two rules govern the annotated form. A nullable container widens through `.nullable()` and then its own step, where it has one, so `@Nullable List<T>` is `.nullable().each(EachInstances.listEach())`, and a null list has no elements. A nullable container inside another is ruled out the same way, and a navigator passes over a null element it would read. And position counts as Java defines it: `String @Nullable []` is a nullable array, while `@Nullable String[]` and `List<@Nullable String>` annotate the elements and leave the field itself non-null.
+
+A traversal from `@GenerateTraversals` or a fold from `@GenerateFolds` over the same component finds no elements in a null either, as [Nullable Components](traversals.md#nullable-components) shows. [Where a `@Nullable` counts](focus_navigation.md#where-a-nullable-counts) says where to write the annotation, an accessor the record declares itself included.
 
 ### Can I build Focus paths at runtime?
 
@@ -94677,6 +94710,7 @@ The `TraversalProcessor` will now discover your `NonEmptyListGenerator` via `Ser
 - **Construct the record through `recordTypeName(component, recordClassName)`**, not the class name you were handed: a generic record's traversal is generated in a method carrying its type variables, and naming the record without them constructs a raw instance.
 - **Name the effect through `effectVariable(component)`** wherever the body you emit writes a `Kind<F, …>`: a record is free to declare a type parameter called `F`, and the generated method then declares the effect under another name.
 - **Map over what `f` returns as it is.** The body is written against `source`, `f` and `applicative`, and `f` is a `Function<A, Kind<F, A>>` at the focus type, so its result needs no cast. A cast to `Kind<F, A>` names the type it already has, and javac reports it under `-Xlint:cast` in every build that compiles your generated source.
+- **Read a `@Nullable` component as non-null.** For a component declared with one of the [six recognised annotations](../optics/focus_navigation.md#nullable-handle-null-values), the processor writes a null check ahead of your body that hands the record back unchanged. Your body needs no check of its own. One marked with another annotation, such as Spring's, reaches your body as it is.
 - **Keep no state that changes between calls.** One instance of each generator serves a whole compilation: every record, every round and each hkj processor that loads generators. A final field set in the constructor, such as the type a generator supports, is fine.
 - **Use fully qualified names** in `supports()` to avoid false matches with similarly named types.
 - **Reuse `Traversals.traverseList()`** when your type can be converted to a `java.util.List`. Most third-party generators follow this pattern: convert to list, traverse, convert back. A map-shaped type hands itself to `Traversals.traverseMapValues()` instead, which keeps the keys and gives back a JDK `Map` to rebuild from.
@@ -103644,6 +103678,8 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 - **The naming forms a generator plugin uses without `Elements` are deprecated for removal in 0.7.0** ([#1594](https://github.com/higher-kinded-j/higher-kinded-j/issues/1594)). They include the `String` form of `generateModifyF`. Each keeps a type-use annotation that a javadoc tag alone deprecates, and its warning in the generated file cannot be suppressed. Override the `GenerationContext` form instead. See [The TraversableGenerator Interface](../tooling/generator_plugins.md#the-traversablegenerator-interface) and [Deprecated for removal in 0.7.0](#deprecated).
 - **Generated optics leave off a type-use annotation they cannot write as it was meant** ([#1571](https://github.com/higher-kinded-j/higher-kinded-j/issues/1571)). That covers one setting a deprecated member, one compiled against another version of a type it names, and, from `@ImportOptics`, one naming a constant another processor writes. Each broke the build or held the wrong value. See [Build-time impact](../optics/production_readiness.md#build-time-impact).
 - **Optics over a type another processor writes match the hand-written build** ([#1598](https://github.com/higher-kinded-j/higher-kinded-j/issues/1598)). An imported one lost its import, a constant from it stopped javac, and a type-use annotation from it was left off. The generators now wait for that type, and report one that never comes, though `@ImportOptics` still leaves the annotation off. See [Optics over types other processors generate](../tooling/manual_setup.md#optics-over-types-other-processors-generate).
+- **Optics over a null `@Nullable` container find no elements** ([#1633](https://github.com/higher-kinded-j/higher-kinded-j/issues/1633)). A traversal from `@GenerateTraversals` or `@ImportOptics`, `@ThroughField` included, threw `NullPointerException` from `modify` and `getAll` when a field declared `@Nullable` was null, and so did a `@GenerateFolds` fold. Each now finds no elements, as the Focus path does. See [Nullable Components](../optics/traversals.md#nullable-components).
+- **A `@Nullable` counts beside an accessor the record declares itself** ([#1633](https://github.com/higher-kinded-j/higher-kinded-j/issues/1633)). A recognised `@Nullable` written on the component, where it then reaches only the backing field, or on that accessor's return type, now counts. The field's Focus method gives an `AffinePath`, and its traversal and fold find no elements in a null. See [Where a `@Nullable` counts](../optics/focus_navigation.md#where-a-nullable-counts).
 - **Traversals over commons-collections4's `HashMultiSet`** ([#1379](https://github.com/higher-kinded-j/higher-kinded-j/issues/1379)). Apache's commons-collections4 4.6.0 deprecates `HashBag` and recommends `HashMultiSet` in its place. A `HashMultiSet` component now gets a traversal, as a `HashBag` one does, where it drew the note for a container no generator supports. See [Apache Commons Collections](../tooling/generator_plugins.md#apache-commons-collections).
 - **Traversals over commons-collections4's `TreeMultiSet`, in its own order** ([#1587](https://github.com/higher-kinded-j/higher-kinded-j/issues/1587)). A `TreeMultiSet` component now gets a traversal, and a Focus path where `@GenerateFocus` widens it. Both rebuild it with the source's comparator, so a custom order is kept and an element needs no natural order. A wildcard element is refused, as on the other sorted containers. See [Apache Commons Collections](../tooling/generator_plugins.md#apache-commons-collections).
 - **`@ImportOptics` pairs a JavaBeans-spelt wither with its getter** ([#1148](https://github.com/higher-kinded-j/higher-kinded-j/issues/1148)). A `witheMail(String)` beside `geteMail()`, as Lombok's `beanspec` capitalisation writes them, gives an `eMail()` lens, as `withEMail` beside `getEMail()` does. The processor says why it refuses a class whose only wither is `with2D(int)`. See [Wither Classes to Lenses](../optics/importing_optics.md#wither-classes-to-lenses).
@@ -103826,6 +103862,7 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 
 - **Of two withers for one getter, `@ImportOptics` sets through the capitalised spelling** ([#1148](https://github.com/higher-kinded-j/higher-kinded-j/issues/1148)): the lens for a class with both `withEMail` and `witheMail` beside `eMail()` set through whichever the class declared first. It now sets through `withEMail`, and a note names `witheMail`, which a spec interface's `@Wither` can choose.
 - **An optic interpreter that wraps each result in `Free.pure` skips the operation's continuation** ([#1154](https://github.com/higher-kinded-j/higher-kinded-j/issues/1154)): a program from `OpticPrograms` runs as before, but a function mapped onto an `OpticOp`, through `OpticOpFunctor` or `Free.translate`, is not applied. Hand the result to `op.k()` and return what it gives.
+- **A traversal or fold over a null `@Nullable` container no longer throws** ([#1633](https://github.com/higher-kinded-j/higher-kinded-j/issues/1633)). A `catch` of the `NullPointerException` it threw no longer runs, and a generator plugin's body no longer sees such a null. A fold over a null `@Nullable` value that is not a container finds nothing: `getAll` gives `[]`, not `[null]`, and `length` 0, not 1.
 - **A sorted collection keeps its order through a generated optic** ([#1430](https://github.com/higher-kinded-j/higher-kinded-j/issues/1430)). A traversal over a `PSortedSet` or `PSortedMap`, and a Focus path over those or an Eclipse Collections sorted set, gave back a custom-ordered source in natural order. It now keeps the source's order. Where code relied on the re-sort, sort the result itself.
 - **A map optic refuses any map but an `IdentityHashMap` holding two keys that `equals` cannot tell apart** ([#1458](https://github.com/higher-kinded-j/higher-kinded-j/issues/1458)), such as a `HashMap` whose key changed after it went in. Writing one lost an entry; it now throws `IllegalArgumentException`. Copy such a map into an `IdentityHashMap` first. An `IdentityHashMap` comes back one, so look its keys up by the same object.
 - **A null optic, modifier or predicate fails when the program is built** ([#1315](https://github.com/higher-kinded-j/higher-kinded-j/issues/1315)). Each `OpticOp` record throws `NullPointerException`, and so does an `OpticPrograms` factory that builds one. It used to fail only when an interpreter ran the program. The validating interpreter no longer reports one as a failed operation. `set` and `setAll` still accept a null new value.
@@ -103904,6 +103941,7 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 | Build and tooling | A class on the classpath that no HKJ generator wrote, such as a dependency's, with the name of a generated Impl, error companion, iso class, Path or HTTP client class: `has the name of a class on the classpath`, or for a Path `A type of that name is already on the classpath` | Rename that class, or the type the class is generated from; for a Path, set a suffix that names a free class | [#855](https://github.com/higher-kinded-j/higher-kinded-j/issues/855) |
 | Optics | An optic interpreter or other code of your own that names an `OpticOp` record: a pattern or type such as `OpticOp.Get<?, ?>` or `OpticOp.Set<S, A>`, or a constructor call such as `new OpticOp.Get<>(source, getter)` | Add the third type argument, as in `OpticOp.Get<?, ?, ?>`, and pass a continuation, `Function.identity()`, to a constructor. Hand each result to `op.k()` and return what it gives, in place of `Free.pure(result)` | [#1154](https://github.com/higher-kinded-j/higher-kinded-j/issues/1154) |
 | Effect Paths | An exhaustive `switch` over `VStream.Step`, in code that pulls a stream by hand or in a stream of your own | Add a `Step.Fail` case. A stream of your own passes it on with itself over the tail, as its `Emit` case does; code that stops there closes the tail and throws the error | [#1029](https://github.com/higher-kinded-j/higher-kinded-j/issues/1029) |
+| Optics | A record that declares its own accessor for a field marked with a `@Nullable` that then reaches only the backing field, as AndroidX's, SpotBugs' and JetBrains' before 17.0 do, or with a `TYPE_USE` `@Nullable` on that accessor's return type alone: the field's Focus method gives an `AffinePath` where it gave a `FocusPath`, and its navigator an `AffinePath` form | Type the variable as `AffinePath`, and read with `getOptional`, as for any nullable field | [#1633](https://github.com/higher-kinded-j/higher-kinded-j/issues/1633) |
 | Optics | A call to the traversal `@GenerateTraversals` generated for a sorted container with a wildcard where it is ordered, such as `PSortedSet<? extends String>` or `PSortedMap<? extends String, V>`. The method is no longer generated, and a note says why | Declare the component with concrete type arguments, such as `PSortedSet<String>` | [#1430](https://github.com/higher-kinded-j/higher-kinded-j/issues/1430) |
 | Optics | With `widenCollections = true`, a Focus method over a commons-collections4 `HashMultiSet` or `TreeMultiSet` component used as its old path to the whole multiset: it now steps into the elements. Also such a component with a wildcard element, such as `TreeMultiSet<? extends Leaf>`, which `@GenerateFocus` now rejects | Use the path over the elements, or keep the multiset's own path from its lens, `FocusPath.of(SLenses.tags())`, adding `@GenerateLenses` if the record lacks it. Name the element type, as in `TreeMultiSet<Leaf>` | [#1379](https://github.com/higher-kinded-j/higher-kinded-j/issues/1379), [#1587](https://github.com/higher-kinded-j/higher-kinded-j/issues/1587) |
 | Optics | A `TraversableGenerator` plugin that extends `OptionalGenerator`, `EitherGenerator`, `MaybeGenerator`, `TryGenerator`, `ValidatedGenerator` or `ArrayGenerator` and overrides a form of `generateModifyF` that takes no `GenerationContext`. Those forms are now final: hkj's processors call the context form, so the override would be passed over. A plugin jar built against an earlier release that does so cannot be loaded, and is reported as an error | Override the `GenerationContext` form instead, naming each type with `context.typeNameOf(type)`, and rebuild the plugin; a user of the plugin updates it to a release built for 0.6.0 | [#1583](https://github.com/higher-kinded-j/higher-kinded-j/issues/1583) |

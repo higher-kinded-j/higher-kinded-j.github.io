@@ -1367,7 +1367,14 @@ The note names the path the field's method returns, which follows the field's [p
 
 ### Where a `@Nullable` counts {#where-a-nullable-counts}
 
-The processor reads each recognised annotation wherever its own `@Target` puts it: JSpecify's `TYPE_USE` on the component's type, JetBrains', AndroidX's and SpotBugs' on the accessor, JSR-305's and Jakarta's on the component itself. A nullable container widens through `.nullable()`, then its own step if it has one: `@Nullable List<T>` is `.nullable().each(EachInstances.listEach())`, so a null list has no elements. Position counts as Java defines it, so `String @Nullable []` is a nullable array, while `@Nullable String[]` and `List<@Nullable String>` annotate the elements.
+The processor reads a recognised annotation in either of two places:
+
+| Written on | Read from |
+|---|---|
+| The component | Wherever the annotation's own `@Target` puts it: the component, its type, the accessor or the backing field |
+| An accessor the record declares itself | The method, or the type it returns |
+
+A nullable container widens through `.nullable()`, then its own step if it has one: `@Nullable List<T>` is `.nullable().each(EachInstances.listEach())`, so a null list has no elements. Position counts as Java defines it, so `String @Nullable []` is a nullable array, while `@Nullable String[]` and `List<@Nullable String>` annotate the elements.
 
 Under a JSpecify checker such as NullAway, every optic and Focus path type takes a nullable focus. So a path typed `FocusPath<LegacyContact, @Nullable String>` checks, and its `.nullable()` is the non-null `AffinePath<LegacyContact, String>`. A read that hands the focus back in an `Optional` or a `Maybe`, such as `getOptional`, `preview` or `toMaybePath`, reads a null focus as absent, since neither can hold one. `toEitherPath` and `toTryPath` each have an overload that says what a null focus becomes, as [A focus that may be null](focus_effects.md#a-focus-that-may-be-null) shows. To focus an Effect Path through such a path, pass `path.nullable()` to the Effect Path's `focus`, with the error that overload takes.
 
@@ -8146,6 +8153,26 @@ Two limits follow from `Collection` being all the declaration says, and `Travers
 
 A component declared as some *other* `Collection` subtype (`Deque<Task>`, `SortedSet<Tag>`, `ArrayList<String>`) has no generator, and is not silently skipped: the processor reports a note on the component, naming the type nothing supports and what to do about it. A note rather than a warning, because the annotation has no per-component opt-out and a processor warning would fail a `-Werror` build with no way to answer it. See [Compiler Errors](compiler_errors.md#generatetraversals-no-traversal-was-generated-for-component-xy-of-type-dequet-a-note).
 
+#### Nullable Components {#nullable-components}
+
+A component declared `@Nullable` may hold no container at all. Its traversal reads a null container as an empty one: `getAll` returns an empty list, and `modify` hands the record back as it is.
+
+```java
+@GenerateTraversals
+record Bench(String coach, @Nullable List<Player> reserves) {}
+
+
+    Bench noReserves = new Bench("Ada", null);
+
+    // Nothing to read, and the record handed back as it was
+    List<Player> none = Traversals.getAll(BenchTraversals.reserves(), noReserves);
+    Bench same =
+        Traversals.modify(
+            BenchTraversals.reserves(), p -> new Player(p.name(), p.score() + 10), noReserves);
+```
+
+The processor writes a null check ahead of the generator's own code, so every container type gets it, a [generator plugin](../tooling/generator_plugins.md)'s included. So does a traversal `@ImportOptics` generates, for a record or [through `@ThroughField`](copy_strategies.md#reaching-into-collections-with-throughfield), and a fold from [`@GenerateFolds`](folds.md#step-1-generating-folds). A Focus path over the same component finds no elements either, since both read the same [six annotations](focus_navigation.md#nullable-handle-null-values), in the [positions that count](focus_navigation.md#where-a-nullable-counts). The processor does not read another library's `@Nullable`, such as Spring's, so it writes no null check for a component marked with one. The generator's own body then meets the null, and every built-in generator throws `NullPointerException` on it.
+
 ### Step 2: Composing a Deep Traversal
 
 Just like other optics, `Traversal`s can be composed with `andThen`. We can chain them together to create a single, deep traversal from the `League` all the way down to each player's `score`.
@@ -9241,6 +9268,8 @@ public record OrderHistory(List<Order> orders) {}
 
 This generates:
 * `OrderHistoryFolds.orders()` → `Fold<OrderHistory, Order>` (focuses on every order)
+
+A component declared with a recognised `@Nullable` that holds null has nothing to fold: `getAll` returns an empty list, and `foldMap` the monoid's empty value, as a [traversal](traversals.md#nullable-components) finds no elements there.
 
 The chapter's `Order` carries no `@GenerateFolds`, so the next steps build its fold with `Fold.of`, from a function that lists the targets: `Fold.of(Order::lines)` focuses on every line. `OrderTraversals.lines().asFold()` reaches the same lines through the traversal the cast generates.
 
@@ -19577,7 +19606,7 @@ Lens<Department, List<Employee>> staff = DepartmentLenses.staff();
 Traversal<Department, Employee> eachMember = DepartmentLenses.staffTraversal();
 ```
 
-An element type written as a wildcard is focused as the type it stands for, as `@GenerateTraversals` does: `List<? extends Employee>` gives a `Traversal<Department, Employee>`, and `List<?>` a `Traversal<Department, Object>`. See [Wildcard Element Types](traversals.md#wildcard-element-types).
+An element type written as a wildcard is focused as the type it stands for, as `@GenerateTraversals` does: `List<? extends Employee>` gives a `Traversal<Department, Employee>`, and `List<?>` a `Traversal<Department, Object>`. See [Wildcard Element Types](traversals.md#wildcard-element-types). A container field declared with a recognised `@Nullable` that holds null has no elements, as [Nullable Components](traversals.md#nullable-components) shows.
 
 ---
 
@@ -20315,6 +20344,8 @@ Order discounted =
         price -> price.subtract(new BigDecimal("5")),
         order);
 ```
+
+A field the spec's lens declares nullable with a recognised `@Nullable`, as in `Lens<Order, @Nullable List<LineItem>>`, or one whose getter the lens reads carries one, has no elements when it is null. The composition steps past the null with `Affines.nullable()` before the container's traversal, auto-detected or named, as a [record's traversal](traversals.md#nullable-components) does.
 
 ### `@ThroughField` Auto-Detection
 
@@ -26984,6 +27015,8 @@ In order of preference:
 4. **Build the path with `AffinePath.ofNullable(getter, setter)`** when there is no generated companion to start from.
 
 Two rules govern the annotated form. A nullable container widens through `.nullable()` and then its own step, where it has one, so `@Nullable List<T>` is `.nullable().each(EachInstances.listEach())`, and a null list has no elements. A nullable container inside another is ruled out the same way, and a navigator passes over a null element it would read. And position counts as Java defines it: `String @Nullable []` is a nullable array, while `@Nullable String[]` and `List<@Nullable String>` annotate the elements and leave the field itself non-null.
+
+A traversal from `@GenerateTraversals` or a fold from `@GenerateFolds` over the same component finds no elements in a null either, as [Nullable Components](traversals.md#nullable-components) shows. [Where a `@Nullable` counts](focus_navigation.md#where-a-nullable-counts) says where to write the annotation, an accessor the record declares itself included.
 
 ### Can I build Focus paths at runtime?
 
