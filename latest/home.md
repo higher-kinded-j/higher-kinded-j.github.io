@@ -61,11 +61,11 @@ Long `Free`, `State`, `Coyoneda` and `FreeAp` programs run without overflowing t
 
 </div>
 <div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Nullness</span>
+<span class="hkj-spotlight-chip">Spring</span>
 
-**[Generated mappings pass NullAway](mapping/rules.md#same-typed-containers-cross-as-copies)**
+**[An error type states its own HTTP status](spring/spring_boot_integration.md#error-status-mapping)**
 
-Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declares.
+`@ErrorStatus(409)` on the variant replaces a class-name table or a naming rule.
 
 </div>
 <div class="hkj-spotlight-card">
