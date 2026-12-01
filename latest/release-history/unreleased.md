@@ -4,7 +4,7 @@ _Not released yet: these changes are on `main`, and the `latest` book describes 
 
 To try them, depend on `0.6.0-SNAPSHOT` from the snapshots repository, as [Gradle SNAPSHOT Configuration](../tooling/manual_setup.md#gradle-snapshot-configuration) shows.
 
-<!-- The same cards as the home page's "Coming in 0.6.0" band: see "The Home Page Band" in docs/STYLE-GUIDE.md. -->
+<!-- The home page echoes this band: see "The Home Page Band" in docs/STYLE-GUIDE.md. -->
 <section class="hkj-spotlight hkj-spotlight-snapshot" aria-labelledby="hkj-spotlight-title">
 <div class="hkj-spotlight-head">
 <p class="hkj-spotlight-eyebrow" id="hkj-spotlight-title">Coming in 0.6.0</p>
@@ -23,6 +23,22 @@ A `MaybePath` step in an `EitherPath` chain: javac says `MaybePath<A> conforms t
 
 </div>
 <div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Type safety</span>
+
+**[`Instances` lookups are checked by javac](../functional/instances_facade.md#what-the-compiler-checks)**
+
+`Instances.monadZero(either())` threw `ClassCastException` when it ran. Now it does not compile.
+
+</div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Build speed</span>
+
+**[Builds with mappings stay incremental](../tooling/manual_setup.md#incremental-compilation)**
+
+A change beside `@GenerateMapping`, `@GenerateMerge` or `@HkjHttpClient` no longer recompiles the whole source set.
+
+</div>
+<div class="hkj-spotlight-card">
 <span class="hkj-spotlight-chip">Stack safety</span>
 
 **[Deep programs run flat](../monads/free_monad.md#what-foldmap-keeps)**
@@ -36,6 +52,22 @@ Long `Free`, `State`, `Coyoneda` and `FreeAp` programs run without overflowing t
 **[Generated mappings pass NullAway](../mapping/rules.md#same-typed-containers-cross-as-copies)**
 
 Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declares.
+
+</div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">New API</span>
+
+**[`ensure` replaces the guard clause](../effect/path_either.md#error-handling)**
+
+`ensure(test, onFail)` turns a success that fails the test into an error, with no `if` returning a `Left`.
+
+</div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Migration</span>
+
+**[A recipe adds the Path family for you](../tooling/openrewrite.md#060-path-family)**
+
+`AddPathFamily` rewrites `Chainable<A>` to `Chainable<?, A>`, and the other capability types with it.
 
 </div>
 </section>
@@ -165,6 +197,7 @@ Copies, guards and `JsonNullable` reads keep what a `@Nullable` component declar
 - **`@GeneratePathBridge` reads an inherited method whose type parameter is bounded by interfaces alone** ([#1552](https://github.com/higher-kinded-j/higher-kinded-j/issues/1552)). A bound such as `<R extends Comparable<T> & Serializable>`, on a method inherited from a generic interface, stopped the build with an `IndexOutOfBoundsException` from the processor.
 - **An effect annotation may name a constant another processor writes** ([#1614](https://github.com/higher-kinded-j/higher-kinded-j/issues/1614)). Set to such a constant, a `@GeneratePathBridge`, `@PathVia`, `@EffectAlgebra` or `@ComposeEffects` value stopped javac with an `AnnotationTypeMismatchException`. Each processor now waits for it, as `@PathSource` does. A `@ComposeEffects` or `@Handles` naming an algebra another processor writes waits for that algebra too. See [Effect annotations naming what other processors generate](../tooling/manual_setup.md#effect-annotations-naming-what-other-processors-generate).
 - **A bridge, an algebra or a Path may name a type another processor writes** ([#1623](https://github.com/higher-kinded-j/higher-kinded-j/issues/1623)). In a bridged signature or an operation's component, it could leave generated code that failed to compile. A bridge dropped such a supertype's methods, and a `@PathSource` witness implementing one was refused. Each now waits for it. See [Effect annotations naming what other processors generate](../tooling/manual_setup.md#effect-annotations-naming-what-other-processors-generate).
+- **A missing `@Handles` handler's message names a top-level operation as declared** ([#1626](https://github.com/higher-kinded-j/higher-kinded-j/issues/1626)). For a record declared beside its algebra, the message now suggests `handlePrint(Print)`.
 - **An effect algebra may permit a top-level operation, or one another processor writes** ([#1625](https://github.com/higher-kinded-j/higher-kinded-j/issues/1625)). `@EffectAlgebra` named a top-level operation record as if nested, so its interpreter and `Ops` failed to compile, and refused one another processor writes with `Permit must be a record type`. It now names each as declared, and waits for the record. See [Effect annotations naming what other processors generate](../tooling/manual_setup.md#effect-annotations-naming-what-other-processors-generate).
 - **An incremental build writes the `@PathSource` Path a clean build writes** ([#1622](https://github.com/higher-kinded-j/higher-kinded-j/issues/1622)). After a change, a Path over a witness `@EffectAlgebra` writes went missing, and a `@Handles` check over an algebra another processor writes was skipped. Both now match a clean build, and in that build an effect algebra another processor writes is refused with the reason. See [Incremental compilation](../tooling/manual_setup.md#incremental-compilation).
 - **A Path's type-mismatch message names the method and both Path types** ([#401](https://github.com/higher-kinded-j/higher-kinded-j/issues/401)). Every built-in Path words it as `MaybePath` did, with no `Default*` class name, and points to the conversion methods and the Path factories. See [A step that returns the wrong kind of Path](../effect/compiler_errors.md#2-a-step-that-returns-the-wrong-kind-of-path).
