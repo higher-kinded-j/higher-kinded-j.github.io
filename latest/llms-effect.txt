@@ -6215,8 +6215,9 @@ TracedPath<Integer> discounted = priced.via(pence -> Path.just(pence - 200));
 ~~~admonish tip title="You can ship now"
 You can give your library's effect a Path of its own: annotate the type, build, and compose with
 `map`, `via` and `run`. If your effect can fail, read [Recovery with `errorType`](#recovery-with-errortype)
-before you ship: `RECOVERABLE` changes what `of` and `pure` take, and a factory of your own keeps
-your callers clear of that. The rest of the page is for when you need more.
+before you ship. At `RECOVERABLE`, `of` and `pure` take a `MonadError` in place of the `Monad`:
+a call whose instance is already one compiles unchanged, and a factory of your own keeps the rest
+clear of it. The rest of the page is for when you need more.
 ~~~
 
 ---
@@ -6319,15 +6320,14 @@ public sealed interface Outcome<A> extends OutcomeKind<A> {
 }
 ```
 
-**At `RECOVERABLE`, `of` and `pure` take a `MonadError` as well as the `Monad`.** `MonadError`
-extends `Monad`, so one instance serves both: `OutcomeMonad` implements
-`MonadError<OutcomeKind.Witness, Problem>`, and the example passes it as each. `recover`,
+**At `RECOVERABLE`, `of` and `pure` take a `MonadError` in place of the `Monad`.** `MonadError`
+extends `Monad`, so the one instance composes the Path and recovers it: `OutcomeMonad` implements
+`MonadError<OutcomeKind.Witness, Problem>`, and the example passes it once. `recover`,
 `recoverWith` and `mapError` then take functions of a `Problem`, so javac checks what each does
 with it:
 
 ```java
-    OutcomePath<String> reservation =
-        OutcomePath.of(reserve("SKU-42"), OutcomeMonad.INSTANCE, OutcomeMonad.INSTANCE);
+    OutcomePath<String> reservation = OutcomePath.of(reserve("SKU-42"), OutcomeMonad.INSTANCE);
 
     Outcome<String> backOrdered =
         OUTCOME.narrow(reservation.recover(problem -> "back-ordered: " + problem.reason()).run());
@@ -6384,8 +6384,8 @@ public sealed interface Outcome<A> extends OutcomeKind<A> {
 Note: @PathSource: errorType 'Problem' has no effect on the generated 'OutcomePath'. The default
 capability, CHAINABLE, generates no recovery methods; recover, recoverWith and mapError are
 generated only for RECOVERABLE. For them, set capability = PathSource.Capability.RECOVERABLE: of
-and pure then take a MonadError<OutcomeKind.Witness, Problem>, so existing calls must pass one.
-Otherwise remove errorType.
+and pure then take a MonadError<OutcomeKind.Witness, Problem> in place of the Monad, so a call
+passing a Monad that is not also a MonadError must change. Otherwise remove errorType.
 ```
 
 The other half, `RECOVERABLE` with no `errorType`, draws a note that opens
@@ -6401,6 +6401,14 @@ public sealed interface Outcome<A> extends OutcomeKind<A> {
   record Failed<A>(Problem problem) implements Outcome<A> {}
 }
 ```
+
+~~~admonish note title="Code written before 0.6.0"
+Before 0.6.0, `of` and `pure` at `RECOVERABLE` took the instance twice. Those forms are deprecated
+for removal in 0.7.0, and the [0.7.0 deprecation migration](../tooling/openrewrite.md#070-deprecation-migration)
+drops the extra argument. If your library publishes the Path, its callers see the deprecation too,
+and your first build on 0.7.0 takes those forms out of your API. They can run the same recipe, and
+a factory of your own keeps them clear of the change.
+~~~
 
 ---
 
@@ -6585,7 +6593,7 @@ Path.free(program, ConsoleOpFunctor.instance()), then remove @PathSource.
 ~~~admonish info title="Key Takeaways"
 * **Only `GenericPath` goes into `ForPath`**, or comes from `Path.from` and a `PathProvider`; `Path.generic` takes a generated Path's `Kind` back to one
 * **A generated Path is a named type**, `TracedPath<A>`, whose `via` javac holds to itself
-* **`of` and `pure` take your `Monad`**, at every level, and the `MonadError` too at `RECOVERABLE`
+* **`of` and `pure` take the instance that composes the Path**: your `Monad`, or at `RECOVERABLE` your `MonadError`, which is a `Monad` too
 * **Recovery needs both `errorType` and `RECOVERABLE`**; either alone draws a note and no recovery
 * **The annotated type names the Path**: the witness is what it wraps, and the `Monad` what composes it
 ~~~
