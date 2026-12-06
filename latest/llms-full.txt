@@ -54451,7 +54451,7 @@ In words: the controller asks for a `ValidatedParse`, which the production prism
 The [hkj-spring example app](../spring/spring_boot_integration.md) runs the seam end to end. `MappingConfiguration` registers the prism, and `UserController`'s parse endpoint injects it. `UserParseFakeCodecSliceTest` swaps in the fake, and asserts the located 422 it produces. The same controller's PATCH endpoint calls `UserPatchMappingImpl.INSTANCE` directly, and a team that calls the Impl this way (`INSTANCE`, `instance()`, or one shared `of(...)` instance) loses nothing. Injection buys a seam for tests, and nothing else.
 
 ~~~admonish tip title="At the Spring boundary"
-A `@WebMvcTest` slice loads none of Higher-Kinded-J's auto-configuration, so import the three it needs, as `UserParseFakeCodecSliceTest` does: [Slice Testing with `@WebMvcTest`](../spring/spring_boot_integration.md#slice-testing-with-webmvctest).
+A `@WebMvcTest` slice brings in Higher-Kinded-J's web and Jackson auto-configuration by itself. It leaves out your own services and configuration, so `UserParseFakeCodecSliceTest` imports the service and its fake codec: [Slice Testing with `@WebMvcTest`](../spring/spring_boot_integration.md#slice-testing-with-webmvctest).
 ~~~
 
 To check the mapping itself rather than fake it, one `MappingLaws` call does it: [Law-checked, in the repo and in your tests](tiers.md#law-checked-in-the-repo-and-in-your-tests).
@@ -97767,18 +97767,13 @@ void shouldHandleAsyncCompletableFuturePathResponse() throws Exception {
 }
 ```
 
-### Slice Testing with `@WebMvcTest`
+### Slice Testing with `@WebMvcTest` {#slice-testing-with-webmvctest}
 
-For fast controller-only tests without the full application context, use Spring's `@WebMvcTest` slice. The slice excludes auto-configurations by default, so the HKJ auto-configurations must be imported explicitly:
+For fast controller-only tests without the full application context, use Spring's `@WebMvcTest` slice. The starter joins the slice by itself, so the test needs no Higher-Kinded-J configuration:
 
 <!-- verify -->
 ```java
 @WebMvcTest(UserController.class)
-@ImportAutoConfiguration({
-    HkjAutoConfiguration.class,
-    HkjJacksonAutoConfiguration.class,
-    HkjWebMvcAutoConfiguration.class
-})
 class UserControllerWebMvcSliceTest {
 
     @Autowired private MockMvc mockMvc;
@@ -97805,7 +97800,13 @@ class UserControllerWebMvcSliceTest {
 }
 ```
 
-The three imports activate EitherPath/ValidationPath/Maybe/Try/IO/CompletableFuture/VTask/VStream/EitherOrBoth/Free return-value handling, Jackson modules for functional types, and the error-status mapper; everything a controller slice needs. A slice does not scan your own configuration, so also `@Import` any class that declares `ErrorStatusResolver` beans. A status declared with `@ErrorStatus` or `HttpStatusCarrier` needs nothing. For integration-style tests covering the full stack, prefer `@SpringBootTest @AutoConfigureMockMvc` as shown above.
+The slice renders a return value as the running application does, because the starter registers its web and Jackson auto-configuration with Spring Boot's test slices. A `Left` gets its mapped status code and the error envelope, and a `Right` is unwrapped, as [JSON Serialisation](#json-serialisation) describes. A nested `Either` or `Validated` takes its tagged shape from [the Jackson module](#nested-values-the-jackson-module). The `hkj.web.*` and `hkj.json.*` properties apply in the slice as they do in the application. A `@JsonTest` slice gets the Jackson module too, so it round-trips `Either`, `Validated` and `NonEmptyList`.
+
+A slice does not scan your own configuration, so `@Import` any class that declares `ErrorStatusResolver` or `ErrorStatusCodeStrategy` beans. A status declared with `@ErrorStatus` or `HttpStatusCarrier` needs nothing.
+
+Spring Boot gives a slice its exclusions from two places: the test's `excludeAutoConfiguration` attribute and the `spring.autoconfigure.exclude` property. An exclusion in `@SpringBootApplication(exclude = ...)` reaches the application alone. So an application that leaves out one of the starter's classes names it in the property, and its slice tests leave it out too. To test one controller without the starter's return-value handlers, write `@WebMvcTest(excludeAutoConfiguration = HkjWebMvcAutoConfiguration.class)`.
+
+For integration-style tests covering the full stack, prefer `@SpringBootTest @AutoConfigureMockMvc`, as in [Testing Either Responses](#testing-either-responses).
 
 ### Unit Testing Services
 
@@ -104263,6 +104264,7 @@ To try them, depend on `0.7.0-SNAPSHOT` from the snapshots repository, as [Gradl
 ## Spring {#spring}
 
 - **A status outside 100 to 999 stops the application at startup** ([#1659](https://github.com/higher-kinded-j/higher-kinded-j/issues/1659)). A typo in `hkj.web.error-status-mappings`, or in a property that holds one status, used to start cleanly and go unreported. The context now fails, naming the key and the value. A custom `ErrorStatusCodeStrategy` outside the range fails the response, naming the error type. See [Error Status Mapping](../spring/spring_boot_integration.md#error-status-mapping).
+- **A `@WebMvcTest` slice renders an `Either` as the running application does** ([#795](https://github.com/higher-kinded-j/higher-kinded-j/issues/795)). The starter joins Spring Boot's `@WebMvcTest` and `@JsonTest` slices, so a `Left(NotFound)` in a slice test is a 404, not a 200 carrying a serialised `Either`. A `@WebMvcTest`'s `@ImportAutoConfiguration` of the three `Hkj*AutoConfiguration` classes can go. See [Slice Testing with `@WebMvcTest`](../spring/spring_boot_integration.md#slice-testing-with-webmvctest).
 
 ---
 
@@ -104288,6 +104290,7 @@ To try them, depend on `0.7.0-SNAPSHOT` from the snapshots repository, as [Gradl
 
 - **A list or set that `Monoids.list()`, `Monoids.set()`, `Semigroups.list()` or `Semigroups.set()` combines cannot be changed** ([#1700](https://github.com/higher-kinded-j/higher-kinded-j/issues/1700)). A change to one, such as `path.written().add(...)` after a `via`, showed in every value that shared it. It now throws `UnsupportedOperationException`, as does the set from `SelectiveAnalyzer.collectPossibleEffects`. Copy first, or append with `tell`.
 - **A configured status outside 100 to 999 stops the application at startup** ([#1659](https://github.com/higher-kinded-j/higher-kinded-j/issues/1659)). This covers every entry of `hkj.web.error-status-mappings`, `hkj.web.either.default-error-status` and its legacy alias, and each handler's own status: `hkj.web.maybe-nothing-status`, `hkj.web.try-failure-status`, `hkj.web.validation-invalid-status`, `hkj.web.validation-field-error-status`, `hkj.web.io-failure-status`, `hkj.web.async-failure-status`, `hkj.web.vtask-failure-status`, `hkj.web.vstream-failure-status` and `hkj.web.free-path-failure-status`, even a value no response ever reached. Correct the value, or take it out so the default applies.
+- **A `@WebMvcTest` slice loads the starter's web and Jackson auto-configuration, and a `@JsonTest` slice its Jackson module** ([#795](https://github.com/higher-kinded-j/higher-kinded-j/issues/795)). A test that asserted a `Left` as a 200, or an `Either` in its raw shape, sees the application's rendering, so update the assertion. A slice ignores `@SpringBootApplication(exclude = ...)`, so move a starter class's exclusion to `spring.autoconfigure.exclude`, which slices read.
 
 ### What stops a build that compiled {#build-changes}
 
