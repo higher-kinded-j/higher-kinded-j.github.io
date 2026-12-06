@@ -16,11 +16,11 @@
   <a href="https://techhub.social/@ultramagnetic"><img src="https://img.shields.io/mastodon/follow/109367467120571209?domain=techhub.social&style=plastic&logoSize=auto" alt="Mastodon Follow"></a>
 </div>
 
-<section class="hkj-spotlight hkj-spotlight-snapshot" aria-labelledby="hkj-spotlight-title">
+<section class="hkj-spotlight" aria-labelledby="hkj-spotlight-title">
 <div class="hkj-spotlight-head">
-<p class="hkj-spotlight-eyebrow" id="hkj-spotlight-title">Coming in 0.6.0</p>
+<p class="hkj-spotlight-eyebrow" id="hkj-spotlight-title">New in 0.6.0</p>
 
-[All changes so far](release-history/unreleased.md)
+[All changes in 0.6.0](release-history/v0_6_0.md)
 
 </div>
 <div class="hkj-spotlight-card hkj-spotlight-lead">
@@ -34,6 +34,22 @@ Path.<AppError, String>right(userId).via(id -> Path.maybe(findUser(id)));
 ```
 
 A `MaybePath` step in an `EitherPath` chain: javac says `MaybePath<A> conforms to` a `Chainable` of the chain's own Path, and the checker names the fix.
+
+</div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Concurrency</span>
+
+**[`Ref` and `Promise` share state between tasks](monads/vtask_shared_state.md)**
+
+Each read and write is a `VTask`, so tasks running at once update one value without a lock, and `memoize()` runs a task once for every branch that needs it.
+
+</div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Spring</span>
+
+**[An error type states its own HTTP status](spring/spring_boot_integration.md#error-status-mapping)**
+
+`@ErrorStatus(409)` on the variant replaces a class-name table or a naming rule.
 
 </div>
 <div class="hkj-spotlight-card">
@@ -53,35 +69,19 @@ A change beside `@GenerateMapping`, `@GenerateMerge` or `@HkjHttpClient` no long
 
 </div>
 <div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Cancellation</span>
+
+**[A timeout stops the task it timed out](effect/path_vtask.md#timeouts)**
+
+`VTask.timeout` interrupts the task and waits for it to stop, so a retried timeout leaves no attempt running.
+
+</div>
+<div class="hkj-spotlight-card">
 <span class="hkj-spotlight-chip">Stack safety</span>
 
 **[Deep programs run flat](monads/free_monad.md#what-foldmap-keeps)**
 
 Long `Free`, `State`, `Coyoneda` and `FreeAp` programs run without overflowing the stack, into the targets the chapter lists.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Spring</span>
-
-**[An error type states its own HTTP status](spring/spring_boot_integration.md#error-status-mapping)**
-
-`@ErrorStatus(409)` on the variant replaces a class-name table or a naming rule.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">New API</span>
-
-**[`ensure` replaces the guard clause](effect/path_either.md#error-handling)**
-
-`ensure(test, onFail)` turns a success that fails the test into an error, with no `if` returning a `Left`.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Migration</span>
-
-**[A recipe adds the Path family for you](tooling/openrewrite.md#060-path-family)**
-
-`AddPathFamily` rewrites `Chainable<A>` to `Chainable<?, A>`, and the other capability types with it.
 
 </div>
 </section>
