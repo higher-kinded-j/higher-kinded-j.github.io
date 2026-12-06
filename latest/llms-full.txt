@@ -3123,7 +3123,7 @@ pipeline.via(order ->
     EitherPath.withRetry(() -> reserveInventory(order), isTransient, policy));
 ```
 
-`withRetry(step, policy)` (without the predicate) retries thrown exceptions only: the pure railway default. Do not wrap non-idempotent steps (a payment) in retry: the whole supplier is re-invoked. See [Resilience Patterns](../resilience/ch_intro.md) for the full treatment, including the per-carrier availability table.
+`withRetry(step, policy)` (without the predicate) retries thrown exceptions only: the pure railway default. `withRetry(step, retryOn, delayHint, policy)` waits as long as a selected `Left` asks, up to the policy's `maxDelay`, as [A Wait the Typed Error Carries](../resilience/retry.md#a-wait-the-typed-error-carries) shows. Do not wrap non-idempotent steps (a payment) in retry: the whole supplier is re-invoked. See [Resilience Patterns](../resilience/ch_intro.md) for the full treatment, including the per-carrier availability table.
 
 ---
 
@@ -4480,6 +4480,7 @@ VResultPath<OrderError, Reservation> guarded =
 
 - **`withRetry(policy)`**: retries *defects* (thrown exceptions) only; a `Left` is a business decision and completes the path as-is, never retried.
 - **`withRetry(retryOn, policy)`**: railway-aware; additionally retries a `Left` that `retryOn` selects (e.g. a transient `SystemError`); on exhaustion the **last `Left`** is returned, keeping the error on the typed channel.
+- **`withRetry(retryOn, delayHint, policy)`**: the railway-aware retry, where `delayHint` reads how long a selected `Left` asks to wait, as [A Wait the Typed Error Carries](../resilience/retry.md#a-wait-the-typed-error-carries) shows.
 - **`withCircuitBreaker(breaker[, onOpen])`**: a `Left` never trips the breaker (it is a successfully computed value); only defects count. With `onOpen`, an open-circuit rejection lands as a typed `Left` instead of a defect.
 - **`withBulkhead(bulkhead[, onFull])`**: bounds how many callers run the computation concurrently; with `onFull`, a rejection lands as a typed `Left`.
 - **`withTimeout(duration, onTimeout)`**: as above, the timeout becomes the designated typed error, on the railway. The computation is interrupted, and the `Left` arrives once it has stopped. Put `detachOnCancel()` before it for the `Left` on time, as [VTaskPath](path_vtask.md#timeouts) explains.
@@ -7108,8 +7109,9 @@ The connection is acquired once; the query is retried within that connection.
 | Cap max delay | `.withMaxDelay(Duration.ofSeconds(30))` |
 | Retry specific errors | `.retryOn(IOException.class)` |
 | Custom predicate | `.retryIf(ex -> ...)` |
+| Let the failure choose the wait | `.delayFrom(RetryAfterHint::read)` |
 | Apply to IOPath | `path.withRetry(policy)` |
-| Simple retry | `path.retry(3)` |
+| Simple retry | `path.retry(3, Duration.ofMillis(100))` |
 
 ---
 
@@ -15403,7 +15405,8 @@ Data runOrFallBack() {
 | `exponentialBackoff(n, initial)` | Unknown recovery time |
 | `exponentialBackoffWithJitter(n, initial)` | Multiple clients retrying |
 | `.retryOn(ExceptionType.class)` | Selective retry |
-| `.withMaxDelay(duration)` | Cap exponential growth |
+| `.withMaxDelay(duration)` | Cap every wait, a hinted one included |
+| `.delayFrom(RetryAfterHint::read)` | Wait as long as a failure that carries a `RetryAfterHint` asks, up to `maxDelay` |
 
 ~~~admonish tip title="See Also"
 See [Advanced Effect Topics](advanced_topics.md) for comprehensive coverage of
@@ -15772,7 +15775,7 @@ A critical dependency usually needs several at once; [Combined Patterns](combine
 ---
 
 ~~~admonish info title="In This Chapter"
-- **Retry** – `RetryPolicy` configuration with fixed, exponential, and jittered backoff strategies. Selective retry based on exception type. Path-native `withRetry` on every carrier, including railway-aware typed retry on `EitherPath` and `VResultPath`.
+- **Retry** – `RetryPolicy` configuration with fixed, exponential, and jittered backoff strategies. Selective retry based on exception type. Path-native `withRetry` on every carrier, including railway-aware typed retry on `EitherPath` and `VResultPath`. A wait the failure names, such as a server's `Retry-After`, in place of the backoff.
 
 - **Circuit Breaker** – A state machine that tracks dependency health across three states (closed, open, half-open). Protects recovering services from being overwhelmed by callers that have not yet noticed the failure.
 
@@ -15815,6 +15818,7 @@ Practise the whole chapter in the [Resilience Patterns Tutorials](../tutorials/r
 - How to configure retry policies with different backoff strategies
 - When to use fixed, exponential, linear, or jittered delays
 - How to filter retries by exception type
+- How a failure such as a server's `Retry-After` can choose the wait before the next attempt
 - How to monitor retry attempts with `RetryEvent`
 - How retry integrates with `VTask` and every Path carrier (`IOPath`, `VTaskPath`, `VResultPath`, and the eager `EitherPath`)
 - Why a business `Left` is never retried, and how to opt selected transient errors into retry
@@ -16030,13 +16034,13 @@ The whole loop, drawn once:
 ```mermaid
 flowchart TD
     accTitle: What Retry does with each attempt's outcome
-    accDescr: Each attempt runs and has one of four outcomes. A Right is returned, and no retry is needed. A Left the predicate does not select is returned unchanged, as a business answer. An exception the policy does not match is rethrown at once. A Left the predicate selects, or a retryable exception, leads to a check for attempts left. If any are left, Retry waits as the backoff strategy says and runs the attempt again. If none are, Retry is exhausted, and gives the last Left or a RetryExhaustedException.
+    accDescr: Each attempt runs and has one of four outcomes. A Right is returned, and no retry is needed. A Left the predicate does not select is returned unchanged, as a business answer. An exception the policy does not match is rethrown at once. A Left the predicate selects, or a retryable exception, leads to a check for attempts left. If any are left, Retry waits as the failure's hint says, or else as the backoff strategy says, and runs the attempt again. If none are, Retry is exhausted, and gives the last Left or a RetryExhaustedException.
     A["run the attempt"] --> O{"outcome?"}
     O -->|"Right"| RV(["returned:<br/>no retry needed"])
     O -->|"Left: not selected<br/>by the predicate"| LV(["returned as-is:<br/>a business answer"])
     O -->|"exception: not matched<br/>by the policy"| RX(["rethrown<br/>immediately"])
     O -->|"Left: selected, or a<br/>retryable exception"| N{"attempts<br/>left?"}
-    N -->|yes| W["wait per the<br/>backoff strategy"] --> A
+    N -->|yes| W["wait: the failure's hint,<br/>else the backoff strategy"] --> A
     N -->|no| X(["exhausted: the last Left,<br/>or RetryExhaustedException"])
 
     classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
@@ -16065,6 +16069,77 @@ Internally both typed carriers are backed by one shared railway-aware retry impl
 ~~~admonish warning title="Never Retry a Non-Idempotent Step"
 Retry re-invokes the whole step. Wrapping a step with side effects that must happen at most once (a payment, an email, an inventory *commit*) risks performing them twice: an attempt can succeed remotely and still throw on the way back. Confine retry to idempotent steps (reads, validations, reservations that can safely be re-issued) and give everything else a single attempt. See [Combined Patterns](combined.md#path-native-resilience-per-step-protection) for a worked per-step example.
 ~~~
+
+---
+
+## Letting the Failure Choose the Delay {#letting-the-failure-choose-the-delay}
+
+A backoff schedule is a guess. Sometimes the failure knows better. A 503 that says `Retry-After: 30` has named its wait, and an open circuit breaker knows when it will next let a call through. `delayFrom` gives the policy a function that reads that wait from the failure:
+
+<!-- verify -->
+```java
+RetryPolicy hinted = RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(100))
+    .delayFrom(RetryAfterHint::read)        // the failure's own wait, where it names one
+    .withMaxDelay(Duration.ofMinutes(1));   // and never more than a minute
+```
+
+`RetryAfterHint::read` reads any failure that implements `RetryAfterHint`. `CircuitOpenException` does, with the time left before the circuit lets a call through. So does the [HTTP client's](../spring/declarative_http_clients.md#resilience-with-vtaskpath) `ResponseErrorDecodeException`, with the response's `Retry-After`.
+
+| The hint function gives | The retry waits |
+|---|---|
+| A duration | That duration, with no jitter, capped at `maxDelay`. A negative one waits no time. |
+| `Optional.empty()` | As the backoff schedule says |
+
+The cap matters, because the server chose the hint. `maxDelay` is what stops a `Retry-After` of one day from holding the retry for a day. The factories and the builder cap at 5 minutes, or at a fixed policy's own delay when that is longer. When the cap cuts a wait short, the retry comes before the server asked, and may be turned away again. The cap is per wait, so on a request path, put a timeout round the retry to bound the whole call, as [The Correct Order](combined.md#the-correct-order) shows. Whether to retry an open circuit's rejection at all is a separate choice, which [Combining with Retry](circuit_breaker.md#combining-with-retry) covers.
+
+### A Wait the Typed Error Carries {#a-wait-the-typed-error-carries}
+
+On the typed carriers, a transient `Left` often carries its wait in a field, decoded from the server's error. Pass a function that reads it, between the predicate and the policy:
+
+<!-- verify -->
+```java
+VResultPath<OrderError, Reservation> resilient =
+    reserveInventoryAsync(order)
+        .withRetry(
+            error -> error instanceof OrderError.Unavailable,   // which Lefts to retry
+            error -> error instanceof OrderError.Unavailable u  // how long each one asks
+                ? Optional.of(u.retryAfter())
+                : Optional.empty(),
+            policy);
+```
+
+`EitherPath.withRetry(step, retryOn, delayHint, policy)` is the eager form. Only the function reads a selected `Left`, even when the policy has its own `delayFrom`, and an empty answer follows the backoff schedule. With a function given, the policy's `delayFrom` reads only a thrown exception.
+
+An error type that implements `RetryAfterHint` needs no function of its own:
+
+<!-- verify -->
+```java
+sealed interface OrderError {
+    record SystemError(String detail) implements OrderError {}
+    record OutOfStock(String sku) implements OrderError {}
+
+    record Unavailable(Duration retryAfter) implements OrderError, RetryAfterHint {
+        @Override
+        public Optional<Duration> retryAfterHint() {
+            return Optional.of(retryAfter);
+        }
+    }
+}
+```
+
+A policy given `delayFrom(RetryAfterHint::read)` then reads such a `Left` on the plain typed `withRetry`, as it reads a failure. The `Left` reaches the policy's hint as an internal exception that implements `RetryAfterHint`, so a hint of your own should test with `instanceof` rather than cast:
+
+<!-- verify -->
+```java
+VResultPath<OrderError, Reservation> resilient =
+    reserveInventoryAsync(order)
+        .withRetry(
+            error -> error instanceof OrderError.Unavailable,
+            RetryPolicy.exponentialBackoff(3, Duration.ofMillis(200))
+                .delayFrom(RetryAfterHint::read));
+```
+
+Implementing the interface makes the error type depend on `hkj-core`. An error type in a module that should not depend on it gives its wait through a function instead.
 
 ---
 
@@ -16111,6 +16186,7 @@ RetryPolicy monitored = RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1))
 | `lastException()` | `Throwable` | The exception that triggered this retry |
 | `nextDelay()` | `Duration` | How long the system will wait before the next attempt |
 | `timestamp()` | `Instant` | When this event occurred |
+| `delaySource()` | `DelaySource` | `BACKOFF` when the schedule set the wait, `HINT` when the failure's hint did |
 
 ---
 
@@ -16149,11 +16225,13 @@ VTask<Data> robust = Retry.retryTask(
 | Cap max delay | `.withMaxDelay(Duration.ofSeconds(30))` |
 | Retry specific errors | `.retryOn(IOException.class)` |
 | Custom predicate | `.retryIf(ex -> ...)` |
+| Let the failure choose the wait | `.delayFrom(RetryAfterHint::read)` |
 | Monitor retries | `.onRetry(event -> ...)` |
 | Apply to VTask | `Retry.retryTask(task, policy)` |
 | Apply to IOPath / VTaskPath / VResultPath | `path.withRetry(policy)` |
 | Wrap an eager EitherPath step | `EitherPath.withRetry(() -> step(), policy)` |
 | Railway-aware typed retry | `path.withRetry(retryOn, policy)` / `EitherPath.withRetry(() -> step(), retryOn, policy)` |
+| Let a typed error choose the wait | `path.withRetry(retryOn, delayHint, policy)` / `EitherPath.withRetry(() -> step(), retryOn, delayHint, policy)` |
 | Simple retry | `Retry.retryTask(task, 3)` |
 | Retry with fallback | `Retry.retryTaskWithFallback(task, policy, fallbackFn)` |
 | Retry with recovery | `Retry.retryTaskWithRecovery(task, policy, recoveryFn)` |
@@ -16162,6 +16240,7 @@ VTask<Data> robust = Retry.retryTask(
 * **A policy is a value**: immutable `RetryPolicy` objects describe attempts, backoff, and which failures are worth retrying; jitter prevents synchronised thundering herds
 * **Retry wraps a computation**: instance-chained `withRetry` on the lazy carriers, static on the eager `EitherPath`
 * **The railway is respected**: a business `Left` is an answer and is never retried by default; the typed overload opts transient errors in, and exhaustion returns the last `Left` on the typed channel
+* **The failure can choose the wait**: `delayFrom` honours a server's `Retry-After` or an open circuit's time left, and `maxDelay` caps it
 * **Only idempotent steps earn retry**: an attempt can succeed remotely and still throw on the way back, so keep payments and other one-shot effects out of retry
 ~~~
 
@@ -16412,7 +16491,19 @@ VTask<String> resilient = Retry.retryTask(
         .retryIf(ex -> !(ex instanceof CircuitOpenException)));
 ```
 
-Note the retry predicate: `CircuitOpenException` should *not* be retried, because the circuit breaker has already determined the service is unhealthy. A service may guard such a call again with the same breaker; the inner guard still counts each attempt, as [The State Machine](#the-state-machine) describes. [Combined Patterns](combined.md) introduces `ResilienceBuilder`, which applies this ordering for you without manual wiring.
+Note the retry predicate: on a request path, `CircuitOpenException` should *not* be retried, because the circuit breaker has already determined the service is unhealthy. A service may guard such a call again with the same breaker; the inner guard still counts each attempt, as [The State Machine](#the-state-machine) describes. [Combined Patterns](combined.md) introduces `ResilienceBuilder`, which applies this ordering for you without manual wiring.
+
+A caller that can afford to wait, such as a batch job, may retry the rejection instead. Give the policy `delayFrom(RetryAfterHint::read)`, and each retry waits for the circuit's time left rather than for its backoff, so it does not arrive early only to be turned away again. Keep `maxDelay` at least as long as the breaker's open duration: a shorter cap cuts the wait, and the retry spends an attempt on the open circuit:
+
+<!-- verify -->
+```java
+// A batch job that can wait: each retry waits for the circuit to half-open
+VTask<String> patient = Retry.retryTask(
+    paymentBreaker.protect(VTask.of(() -> paymentService.get(url))),
+    RetryPolicy.fixed(5, Duration.ofSeconds(1))
+        .delayFrom(RetryAfterHint::read)
+        .withMaxDelay(Duration.ofMinutes(2)));
+```
 
 ~~~admonish info title="Key Takeaways"
 * **Three states**: CLOSED counts consecutive failures and opens at `failureThreshold`; OPEN rejects instantly for `openDuration`
@@ -17007,7 +17098,8 @@ This ordering ensures:
 - The **timeout** cancels the entire operation, including all retries and wait times, when its time runs out
 - The **bulkhead** prevents too many concurrent operations from even starting
 - **Retry** re-attempts the inner operation, each attempt independently
-- The **circuit breaker** evaluates each attempt, and the first `CircuitOpenException` stops the retry. `ResilienceBuilder`, `Resilience.withCircuitBreakerAndRetry` and `Resilience.protect` decline it whatever the retry policy says. The caller gets it at once, not a `RetryExhaustedException` after more waits. A `Retry` you wrap round a breaker yourself needs `.retryIf(ex -> !(ex instanceof CircuitOpenException))`, as [Circuit Breaker](circuit_breaker.md#combining-with-retry) shows
+- The **circuit breaker** evaluates each attempt, and the first `CircuitOpenException` stops the retry. `ResilienceBuilder`, `Resilience.withCircuitBreakerAndRetry` and `Resilience.protect` decline it whatever the retry policy says. The caller gets it at once, not a `RetryExhaustedException` after more waits.
+- **A `Retry` you wrap round a breaker yourself decides for itself.** It excludes the rejection with `.retryIf(ex -> !(ex instanceof CircuitOpenException))`, or waits it out with `.delayFrom(RetryAfterHint::read)`, as [Circuit Breaker](circuit_breaker.md#combining-with-retry) shows
 
 ## Using ResilienceBuilder
 
@@ -17074,6 +17166,7 @@ The `with*` vocabulary is available across the Path family, so resilience compos
 |------------|:--------:|:-----------:|:-------------:|:---------------------:|
 | `withRetry(policy)` | ✓ | ✓ | ✓ | ✓ |
 | `withRetry(retryOn, policy)`: typed errors opt in | · | · | ✓ | ✓ |
+| `withRetry(retryOn, delayHint, policy)`: a typed error names its wait | · | · | ✓ | ✓ |
 | `retry(maxAttempts, initialDelay)` convenience | ✓ | ✓ | · | · |
 | `withTimeout(duration)` | ✓ | ✓ | · | · |
 | `withTimeout(duration, onTimeout)`: timeout as a typed `Left` | · | · | ✓ | ✓ |
@@ -89491,6 +89584,7 @@ Resilience wraps a *computation*. The lazy carriers (`IOPath`, `VTaskPath`, `VRe
 |---------|--------------------------|------------------------------|
 | Retry on thrown exceptions | `path.withRetry(policy)` | `EitherPath.withRetry(() -> step(), policy)` |
 | Railway-aware retry (typed errors opt in) | `vresultPath.withRetry(retryOn, policy)` | `EitherPath.withRetry(() -> step(), retryOn, policy)` |
+| Retry as long as a typed error asks | `vresultPath.withRetry(retryOn, delayHint, policy)` | `EitherPath.withRetry(() -> step(), retryOn, delayHint, policy)` |
 | Time budget | `path.withTimeout(duration)` / `vresultPath.withTimeout(duration, onTimeout)` | `EitherPath.withTimeout(() -> step(), duration, onTimeout)` |
 | Circuit breaker | `path.withCircuitBreaker(breaker)` / `vresultPath.withCircuitBreaker(breaker, onOpen)` | `EitherPath.withCircuitBreaker(() -> step(), breaker[, onOpen])` |
 | Bulkhead | `path.withBulkhead(bulkhead)` / `vresultPath.withBulkhead(bulkhead, onFull)` | `EitherPath.withBulkhead(() -> step(), bulkhead[, onFull])` |
@@ -98027,7 +98121,7 @@ Get started today by adding the dependency and returning functional types from y
 - How to declare an HTTP client that returns `EitherPath`, `VTaskPath`, or `MaybePath`
 - How to wire a client by configuration (base URL, timeouts) and autowire it by its own interface
 - How a response decodes back into a typed error, and the three ways to override the mapping: `@OnStatus`, `hkj.client.status-error-mappings`, and a custom decoder
-- How the `VTaskPath` variant adds retries, circuit breakers, and a `Retry-After` hook
+- How to add retries and circuit breakers, and wait as long as a server's `Retry-After` asks
 - How to consume Server-Sent Events into a `VStreamPath`
 ~~~
 
@@ -98244,7 +98338,7 @@ Each method picks how the call is run and what shape the result takes. (`Right`/
 | Return type | Evaluation | 2xx | non-2xx | Use when |
 |---|---|---|---|---|
 | `EitherPath<E, T>` | Eager, blocks the calling thread | `Right(body)` | `Left(decoded error)` | A straightforward request/response call |
-| `VTaskPath<Either<E, T>>` | Deferred onto a virtual thread | `Right(body)` | `Left(decoded error)` | You want retries, a circuit breaker, a timeout, or a `Retry-After` hook |
+| `VTaskPath<Either<E, T>>` | Deferred onto a virtual thread | `Right(body)` | `Left(decoded error)` | You want retries, a circuit breaker, or a timeout |
 | `MaybePath<T>` | Eager, blocks the calling thread | `Just(body)` | 404 → `Nothing` | Absence is normal and untyped (a lookup that may miss) |
 | `EitherPath<E, Unit>` | Eager, blocks the calling thread | `Right(Unit.INSTANCE)`, body ignored | `Left(decoded error)` | The endpoint sends no body, such as a `DELETE` answered with 204 |
 | `VTaskPath<Either<E, Unit>>` | Deferred onto a virtual thread | `Right(Unit.INSTANCE)`, body ignored | `Left(decoded error)` | As above, with retries or a timeout |
@@ -98337,25 +98431,51 @@ For each method, a configured status whose type is **assignable** to that method
 
 **The problem:** you call a non-HKJ server that does not emit the envelope.
 
-**The solution:** supply a `ResponseErrorDecoder` (or replace the `ResponseErrorDecoderFactory` bean) that maps the status and body to your error type however you like. Without one, a foreign or empty body raises `ResponseErrorDecodeException`, unless the error type is `Unit`.
+**The solution:** supply a `ResponseErrorDecoder` (or replace the `ResponseErrorDecoderFactory` bean) that maps the status and body to your error type however you like. Without one, a foreign or empty body raises `ResponseErrorDecodeException`, unless the error type is `Unit`. A custom decoder that throws for a body it cannot read keeps the `Retry-After` by building the exception from the response, `new ResponseErrorDecodeException(response, cause)`.
 
 ---
 
 ## Resilience with `VTaskPath`
 
-Because the `VTaskPath` variant defers the call onto a virtual thread, the standard resilience combinators compose directly on the result:
+Because the `VTaskPath` variant defers the call onto a virtual thread, the standard resilience combinators compose directly on the result. A POST is not safe to repeat, so this one gets a breaker and a timeout, and no retry:
 
 <!-- verify -->
 ```java
 Either<ApiError, UserDto> result =
     userClientApi.create(body)                 // VTaskPath<Either<ApiError, UserDto>>
-        .withRetry(RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(100)))
         .withCircuitBreaker(breaker)
         .timeout(Duration.ofSeconds(2))
         .unsafeRun();
 ```
 
-`Retry-After` is a **hook**, not automatic: when the server signals back-off (typically an `HttpHeaderCarrier` error on a 429 or 503), a custom decoder reads it via `ClientErrorResponse.retryAfter()` and feeds it into the retry policy.
+A server that needs time to recover often says how long, with `Retry-After` on a 429 or a 503. Retry only a call that is safe to repeat, such as a GET. Where the wait ends up depends on whether the error body decodes:
+
+| The error body | It arrives as | The retry reads its wait with |
+|---|---|---|
+| Decodes into your error type | A `Left`, which carries whatever the body sent | The typed retry, with a function that reads the wait from the error |
+| Does not decode into your error type, such as an HTML 503 from a proxy | `ResponseErrorDecodeException`, which keeps the header | `RetryPolicy.delayFrom(RetryAfterHint::read)` |
+
+For the first, the wait usually comes back in the error itself. A server error such as [`MfaThrottledError(int retryAfterSeconds)`](spring_boot_integration.md#response-header-injection) sends it in the body, beside the header. The typed retry takes any function from the error to its wait, as [A Wait the Typed Error Carries](../resilience/retry.md#a-wait-the-typed-error-carries) shows:
+
+- **An `EitherPath` method's call goes in the static form.** Write `EitherPath.withRetry(() -> call, retryOn, delayHint, policy)`.
+- **A `VTaskPath<Either<E, T>>` method's result becomes a `VResultPath` first.** Write `Path.vresult(path.run()).withRetry(retryOn, delayHint, policy)`.
+
+Only an error whose body leaves the wait out needs a custom decoder, which copies `ClientErrorResponse.retryAfter()` into it. A JSON object body usually counts as decoding, since the decoder binds it loosely, so a gateway's JSON 429 arrives as a `Left` without its header and needs one too. A `MaybePath` method's 429 or 503 propagates as Spring's `RestClientResponseException`, which carries no hint.
+
+For the second, give the policy the hint, cap the wait, and retry only the statuses worth repeating:
+
+<!-- verify -->
+```java
+EitherPath<ApiError, UserDto> user =
+    EitherPath.withRetry(
+        () -> userClientApi.getUser("42"),
+        RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(100))
+            .retryIf(t -> t instanceof ResourceAccessException            // a transport failure,
+                || t instanceof ResponseErrorDecodeException e             // or a 429 or a 5xx
+                    && (e.status().value() == 429 || e.status().is5xxServerError()))
+            .delayFrom(RetryAfterHint::read)          // as long as the server asks
+            .withMaxDelay(Duration.ofSeconds(30)));   // but never more than 30 seconds
+```
 
 ~~~admonish info title="Hands-On Learning"
 The runnable [end-to-end test](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/client-example/src/test/java/org/higherkindedj/spring/clientexample/UserClientApiEndToEndTest.java) drives the generated client against a `MockRestServiceServer`: a 200 becomes `Right`, a 404 envelope becomes `Left(ApiError)`, and the deferred `create` posts a body and yields `Right` when run.
@@ -103725,7 +103845,7 @@ Resource<Lock> lock = Resource.make(
 
 ## Retry
 
-**Definition:** A resilience pattern that runs a failed operation again after a short wait, on the belief that transient failures (a network blip, a database failover) will clear if given time. A `RetryPolicy` sets how many attempts to make, how long to wait between them (fixed, linear, or exponential backoff, optionally with jitter), and which failures are worth retrying. Applied as `withRetry` in the resilience vocabulary. On the typed-error carriers a business `Left` is a value, not a failure, so it is never retried.
+**Definition:** A resilience pattern that runs a failed operation again after a short wait, on the belief that transient failures (a network blip, a database failover) will clear if given time. A `RetryPolicy` sets how many attempts to make, how long to wait between them (fixed, linear, or exponential backoff, optionally with jitter), and which failures are worth retrying. The failure can name its own wait instead, such as a server's `Retry-After`. Applied as `withRetry` in the resilience vocabulary. On the typed-error carriers a business `Left` is a value, not a failure, so it is never retried.
 
 **Related:** [Retry](../resilience/retry.md), [Resilience Combinators](#resilience-combinators), [Circuit Breaker](#circuit-breaker)
 
@@ -104242,6 +104362,7 @@ _Not released yet: these changes are on `main`, and the `latest` book describes 
 To try them, depend on `0.7.0-SNAPSHOT` from the snapshots repository, as [Gradle SNAPSHOT Configuration](../tooling/manual_setup.md#gradle-snapshot-configuration) shows.
 
 ~~~admonish info title="At a glance"
+- **A retry can wait as long as the failure asks**, such as a server's `Retry-After` or an open circuit's time left, where it used to follow its backoff schedule.
 - **A list or set that `Monoids` and `Semigroups` combine cannot be changed**, so a change to one no longer shows in every value that shares it.
 - **A configured HTTP status outside 100 to 999 stops the application at startup**, where it used to wait for the first response that needed it.
 - **The checker's `path-type-mismatch` note no longer suggests a call that does not compile**, where it used to write `()` after a conversion that needs an argument.
@@ -104259,10 +104380,13 @@ To try them, depend on `0.7.0-SNAPSHOT` from the snapshots repository, as [Gradl
 
 ## Effect Paths {#effect-paths}
 
+- **A retry can wait as long as the failure asks** ([#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800)). `RetryPolicy.delayFrom(RetryAfterHint::read)` waits for a server's `Retry-After` or an open circuit's time left instead of the backoff, capped at `maxDelay`. A typed `withRetry` reads a wait from a `Left`, and `RetryEvent.delaySource()` tells a listener which set the wait. See [Letting the Failure Choose the Delay](../resilience/retry.md#letting-the-failure-choose-the-delay).
+
 ---
 
 ## Spring {#spring}
 
+- **The HTTP client keeps the `Retry-After` of an error body it cannot decode** ([#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800)). `ResponseErrorDecodeException` carries the header, so `RetryPolicy.delayFrom(RetryAfterHint::read)` waits as long as the server asks, up to the policy's `maxDelay`. A custom decoder keeps it by building the exception with `new ResponseErrorDecodeException(response, cause)`. See [Resilience with `VTaskPath`](../spring/declarative_http_clients.md#resilience-with-vtaskpath).
 - **A status outside 100 to 999 stops the application at startup** ([#1659](https://github.com/higher-kinded-j/higher-kinded-j/issues/1659)). A typo in `hkj.web.error-status-mappings`, or in a property that holds one status, used to start cleanly and go unreported. The context now fails, naming the key and the value. A custom `ErrorStatusCodeStrategy` outside the range fails the response, naming the error type. See [Error Status Mapping](../spring/spring_boot_integration.md#error-status-mapping).
 - **A `@WebMvcTest` slice renders an `Either` as the running application does** ([#795](https://github.com/higher-kinded-j/higher-kinded-j/issues/795)). The starter joins Spring Boot's `@WebMvcTest` and `@JsonTest` slices, so a `Left(NotFound)` in a slice test is a 404, not a 200 carrying a serialised `Either`. A `@WebMvcTest`'s `@ImportAutoConfiguration` of the three `Hkj*AutoConfiguration` classes can go. See [Slice Testing with `@WebMvcTest`](../spring/spring_boot_integration.md#slice-testing-with-webmvctest).
 
@@ -104291,11 +104415,15 @@ To try them, depend on `0.7.0-SNAPSHOT` from the snapshots repository, as [Gradl
 - **A list or set that `Monoids.list()`, `Monoids.set()`, `Semigroups.list()` or `Semigroups.set()` combines cannot be changed** ([#1700](https://github.com/higher-kinded-j/higher-kinded-j/issues/1700)). A change to one, such as `path.written().add(...)` after a `via`, showed in every value that shared it. It now throws `UnsupportedOperationException`, as does the set from `SelectiveAnalyzer.collectPossibleEffects`. Copy first, or append with `tell`.
 - **A configured status outside 100 to 999 stops the application at startup** ([#1659](https://github.com/higher-kinded-j/higher-kinded-j/issues/1659)). This covers every entry of `hkj.web.error-status-mappings`, `hkj.web.either.default-error-status` and its legacy alias, and each handler's own status: `hkj.web.maybe-nothing-status`, `hkj.web.try-failure-status`, `hkj.web.validation-invalid-status`, `hkj.web.validation-field-error-status`, `hkj.web.io-failure-status`, `hkj.web.async-failure-status`, `hkj.web.vtask-failure-status`, `hkj.web.vstream-failure-status` and `hkj.web.free-path-failure-status`, even a value no response ever reached. Correct the value, or take it out so the default applies.
 - **A `@WebMvcTest` slice loads the starter's web and Jackson auto-configuration, and a `@JsonTest` slice its Jackson module** ([#795](https://github.com/higher-kinded-j/higher-kinded-j/issues/795)). A test that asserted a `Left` as a 200, or an `Either` in its raw shape, sees the application's rendering, so update the assertion. A slice ignores `@SpringBootApplication(exclude = ...)`, so move a starter class's exclusion to `spring.autoconfigure.exclude`, which slices read.
+- **`RetryPolicy.fixed` caps a wait at 5 minutes, not at its own delay** ([#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800)). Its `maxDelay()` is now 5 minutes, or the delay when longer, so a `Retry-After` can ask for more. A `withBackoffMultiplier` over 1 now grows its waits, and a longer `withInitialDelay` now sets every wait, up to that cap. To keep the old cap, add `.withMaxDelay(delay)`.
+- **`RetryEvent` has a fifth component, `delaySource`** ([#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800)). Its `toString` and `equals` include it, and so does a serialiser that writes record components, such as Jackson. An event names `BACKOFF` unless a hint set the wait: the policy's `delayFrom`, or a typed retry's `delayHint`.
+- **`CircuitOpenException` and `RetryEvent` refuse a null** ([#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800)). Building either with a null argument now throws `NullPointerException`, naming the argument. The library never passes one, so only code that builds them itself can notice.
 
 ### What stops a build that compiled {#build-changes}
 
 | Area | Now fails the build | Do this | Issue |
 |---|---|---|---|
+| Effect Paths | A record pattern that takes `RetryEvent` apart into four components | Add a fifth, for `delaySource` | [#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800) |
 
 ### Deprecated for removal in 0.8.0 {#deprecated}
 
