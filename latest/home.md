@@ -30,10 +30,10 @@
 
 <!-- verify -->
 ```java
-public Either<DomainError, User> getUser(@PathVariable String id);
+public Either<DomainError, User> signup(@Valid @RequestBody SignupRequest request);
 ```
 
-With `hkj-spring-boot-openapi` beside springdoc, a controller method like this one is documented as a `User` at 200 and `UserNotFoundError` at 404, not as an `Either` no client receives.
+With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a `User` at 200, its errors at 400 and 404, and the 422 a failed `@Valid` body gets, not as an `Either` no client receives.
 
 </div>
 </section>
