@@ -16,72 +16,24 @@
   <a href="https://techhub.social/@ultramagnetic"><img src="https://img.shields.io/mastodon/follow/109367467120571209?domain=techhub.social&style=plastic&logoSize=auto" alt="Mastodon Follow"></a>
 </div>
 
-<section class="hkj-spotlight" aria-labelledby="hkj-spotlight-title">
+<section class="hkj-spotlight hkj-spotlight-snapshot" aria-labelledby="hkj-spotlight-title">
 <div class="hkj-spotlight-head">
-<p class="hkj-spotlight-eyebrow" id="hkj-spotlight-title">New in 0.6.0</p>
+<p class="hkj-spotlight-eyebrow" id="hkj-spotlight-title">Coming in 0.7.0</p>
 
-[All changes in 0.6.0](release-history/v0_6_0.md)
+[All changes so far](release-history/unreleased.md)
 
 </div>
 <div class="hkj-spotlight-card hkj-spotlight-lead">
-<span class="hkj-spotlight-chip">Compile-time</span>
+<span class="hkj-spotlight-chip">OpenAPI</span>
 
-**[A step of the wrong kind of Path no longer compiles](effect/capabilities.md#the-family-parameter)**
+**[The OpenAPI document shows what each controller really sends](spring/openapi.md)**
 
-<!-- verify:rejects "MaybePath<A> conforms to" -->
+<!-- verify -->
 ```java
-Path.<AppError, String>right(userId).via(id -> Path.maybe(findUser(id)));
+public Either<DomainError, User> getUser(@PathVariable String id);
 ```
 
-A `MaybePath` step in an `EitherPath` chain: javac says `MaybePath<A> conforms to` a `Chainable` of the chain's own Path, and the checker names the fix.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Concurrency</span>
-
-**[`Ref` and `Promise` share state between tasks](monads/vtask_shared_state.md)**
-
-Each read and write is a `VTask`, so tasks running at once update one value without a lock, and `memoize()` runs a task once for every branch that needs it.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Spring</span>
-
-**[An error type states its own HTTP status](spring/spring_boot_integration.md#error-status-mapping)**
-
-`@ErrorStatus(409)` on the variant replaces a class-name table or a naming rule.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Type safety</span>
-
-**[`Instances` lookups are checked by javac](functional/instances_facade.md#what-the-compiler-checks)**
-
-`Instances.monadZero(either())` threw `ClassCastException` when it ran. Now it does not compile.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Build speed</span>
-
-**[Builds with mappings stay incremental](tooling/manual_setup.md#incremental-compilation)**
-
-A change beside `@GenerateMapping`, `@GenerateMerge` or `@HkjHttpClient` no longer recompiles the whole source set.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Cancellation</span>
-
-**[A timeout stops the task it timed out](effect/path_vtask.md#timeouts)**
-
-`VTask.timeout` interrupts the task and waits for it to stop, so a retried timeout leaves no attempt running.
-
-</div>
-<div class="hkj-spotlight-card">
-<span class="hkj-spotlight-chip">Stack safety</span>
-
-**[Deep programs run flat](monads/free_monad.md#what-foldmap-keeps)**
-
-Long `Free`, `State`, `Coyoneda` and `FreeAp` programs run without overflowing the stack, into the targets the chapter lists.
+With `hkj-spring-boot-openapi` beside springdoc, a controller method like this one is documented as a `User` at 200 and `UserNotFoundError` at 404, not as an `Either` no client receives.
 
 </div>
 </section>
