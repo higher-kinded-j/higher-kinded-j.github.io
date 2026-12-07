@@ -36,7 +36,7 @@ Each type class links the section that states its laws.
 | [`Monoid`](../functional/semigroup_and_monoid.md#three-laws) | Not supported yet |
 | [`Functor`](../functional/functor.md#two-laws) | `FunctorLaws`: identity, composition |
 | [`Applicative`](../functional/applicative.md#four-laws) | `ApplicativeLaws`: identity, homomorphism, interchange, composition |
-| [`Selective`](../functional/selective.md#laws) | `SelectiveLaws`: left pure, right pure |
+| [`Selective`](../functional/selective.md#laws) | `SelectiveLaws`: left pure, right pure, if s true, if s false, when s false |
 | [`Monad`](../functional/monad.md#three-laws) | `MonadLaws`: left identity, right identity, associativity |
 | [`MonadError`](../functional/monad_error.md#three-laws) | Not supported yet |
 | [`Alternative`](../functional/alternative.md#laws) | Not supported yet |
@@ -55,7 +55,7 @@ Each checker for a type class over one parameter takes the instance, a few value
 
 Where a type class reads "Not supported yet", check its laws in a test of your own, as the sections for [`MonadError`](../functional/monad_error.md#three-laws) and [`Alternative`](../functional/alternative.md#laws) do. `TraverseLaws` checks identity only, so a `Traverse` instance's naturality and composition need a test of your own too.
 
-`SelectiveLaws` checks left pure and right pure, two properties that the laws of the [Selective paper](https://dl.acm.org/doi/10.1145/3341694) do not require, and it checks none of the paper's laws. The library's instances keep both properties. The paper does not require a `select` to skip the function for a `Right`, so an instance of your own can keep its laws and still fail right pure.
+`SelectiveLaws` checks left pure and right pure, and that `ifS` and `whenS` leave out the branch the condition does not pick. The laws of the [Selective paper](https://dl.acm.org/doi/10.1145/3341694) require none of these, and the checker checks none of the paper's laws. The library's instances keep them. The paper does not require a `select` to skip the function for a `Right`. An instance of your own can keep its laws and still fail right pure, or the checks of `ifS` and `whenS`.
 
 **The claims on this page are tested** in [LawsBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/foundations/laws/LawsBookTest.java) and in the tests of the pages each row links.
 
