@@ -106,6 +106,7 @@ If you use Spring's dependency injection and wonder how `ReaderPath` compares, s
 
 ~~~admonish info title="In This Chapter"
 - **Spring Boot Integration** – Configure Spring to accept Either, Validated, CompletableFuturePath, VTaskPath, and VStreamPath as controller return types. The framework automatically maps Right to 200 OK and Left to appropriate error statuses. VTaskPath provides virtual thread async, VStreamPath provides SSE streaming.
+- **Bean Validation and Views**: A failed `@Valid` request gets the same located 422 a returned `Validated` gets. A `@Controller` that renders pages returns its `Either`, and the starter sets the status and picks the view.
 - **Declarative HTTP Clients** – The outbound inverse of the controller handlers. `@HkjHttpClient` generates a client whose methods return Effect Paths and decodes the response back into a typed error, so the error channel survives a service-to-service call. Wiring is configuration; you autowire your own interface.
 - **Migration Guide** – A practical path from exception-based error handling to functional types. Start with one endpoint, prove the pattern, then expand incrementally.
 - **EffectBoundary Integration** – Compose multiple effect algebras into a single program and interpret them at a clean boundary. `@EnableEffectBoundary` auto-discovers `@Interpreter` beans, combines them, and bridges Free monads into the existing *Path handler ecosystem. Progressive adoption from a single `@Bean` to full auto-wiring.
@@ -116,9 +117,10 @@ If you use Spring's dependency injection and wonder how `ReaderPath` compares, s
 ## Chapter Contents
 
 1. [Spring Boot Integration](spring_boot_integration.md) - Using Either, Validated, and *Path types in controllers
-2. [Declarative HTTP Clients](declarative_http_clients.md) - Calling other services and keeping the typed error
-3. [Migrating to Functional Errors](migrating_to_functional_errors.md) - Moving from exceptions to functional error handling
-4. [EffectBoundary Integration](effect_boundary_integration.md) - Composable effects with auto-wired interpreters
+2. [Bean Validation and Views](bean_validation_and_views.md) - `@Valid` requests and view-returning controllers on the same railway
+3. [Declarative HTTP Clients](declarative_http_clients.md) - Calling other services and keeping the typed error
+4. [Migrating to Functional Errors](migrating_to_functional_errors.md) - Moving from exceptions to functional error handling
+5. [EffectBoundary Integration](effect_boundary_integration.md) - Composable effects with auto-wired interpreters
 
 ---
 
@@ -586,6 +588,8 @@ To substitute a fake for `userCodec` in a `@WebMvcTest` slice, see [Injecting an
 The leg is selected purely by payload shape, so **any** all-`FieldError` payload takes it: `Path.fields()` assemblies, `@GenerateAssembly` results and hand-built `NonEmptyList<FieldError>`s included, not just a mapper `parse`. A pre-existing `Path.fields()` endpoint therefore moves from 400 to 422 on upgrade; set `hkj.web.validation-field-error-status: 400` to restore the old status.
 
 Mixed, empty or non-`FieldError` payloads keep the generic rendering and `hkj.web.validation-invalid-status` (default 400), unless their errors all [declare one status](#error-status-mapping).
+
+A failed `@Valid` request takes the same leg, without a line of your code, as [Bean Validation and Views](bean_validation_and_views.md#valid-requests) shows.
 
 The example module's `POST /api/users/parse` endpoint shows the full leg; its PATCH sibling deliberately travels a different one, [below](#sparse-patch).
 
@@ -1107,8 +1111,10 @@ hkj:
     free-path-enabled: true                 # Enable FreePath handler (default: true)
     validation-invalid-status: 400          # Status for generic validation errors (default: 400)
     validation-field-error-status: 422      # Status for FieldError-shaped validation errors (default: 422)
+    bean-validation-bridge-enabled: true    # Failed @Valid requests take the 422 leg (default: true)
     either:
       default-error-status: 400             # Default HTTP status for unmapped Left errors
+      error-view: error                     # View a view-returning handler's Left renders (default: error)
 ```
 
 The canonical key for the EitherPath default error status is `hkj.web.either.default-error-status`. The legacy flat path `hkj.web.default-error-status` is preserved as a backward-compatible alias and binds to the same value.
@@ -1775,7 +1781,7 @@ public class UserService {
 
 ### Does this work with validation annotations (`@Valid`)?
 
-The integration focuses on functional validation patterns. For Spring's `@Valid` integration, you can convert `BindingResult` to `Validated` in your controllers.
+Yes. With Bean Validation on the classpath, a failed `@Valid` request gets the same located 422 a returned `Validated` of `FieldError`s gets. When you want the failures in hand, `BindingResults.toValidated` turns a `BindingResult` into a `Validated`. [Bean Validation and Views](bean_validation_and_views.md) shows both.
 
 ---
 
@@ -1785,6 +1791,7 @@ The integration focuses on functional validation patterns. For Spring's `@Valid`
 - [Validated Monad](../monads/validated_monad.md) - Validation patterns
 - [Effect Path API](../effect/path_types.md) - Path types and async composition
 - [Migration Guide](./migrating_to_functional_errors.md) - Step-by-step migration
+- [Bean Validation and Views](bean_validation_and_views.md) - `@Valid` requests and view-returning controllers
 - [Configuration Guide](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/CONFIGURATION.md) - Complete configuration options
 - [Jackson Serialisation](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/JACKSON_SERIALIZATION.md) - JSON format details
 - [Security Integration](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/SECURITY.md) - Spring Security patterns
@@ -1811,6 +1818,378 @@ Get started today by adding the dependency and returning functional types from y
 ---
 
 **Previous:** [Spring Integration](ch_intro.md)
+**Next:** [Bean Validation and Views](bean_validation_and_views.md)
+
+<!-- Source: spring/bean_validation_and_views.md -->
+
+<!-- description: Answer a failed @Valid request with the same located 422 a returned Validated gets, and return an Either from a view-returning Spring MVC controller. -->
+
+# Bean Validation and Views: One Error Vocabulary for Every Handler
+## _`@Valid` Requests and View-Returning Controllers on the Same Railway_
+
+~~~admonish info title="What You'll Learn"
+- How a failed `@Valid` request gets the same located 422 that a returned `Validated` gets, with no code of yours
+- How to keep `@Valid` failures in hand with a `BindingResult`, and carry on along the railway
+- How a `@Controller` method returns `Either<DomainError, String>` and lets the starter set the status and pick the view
+- How a `Left` names the view it renders with `ViewCarrier`, such as the form it came from
+~~~
+
+~~~admonish note title="Before You Start"
+This page builds on [The 422 leg](spring_boot_integration.md#the-422-leg): the response a controller
+gets when it returns an `Invalid` made of located `FieldError`s. The first half needs Jakarta Bean
+Validation on the classpath, which `spring-boot-starter-validation` brings.
+~~~
+
+~~~admonish example title="See Example Code"
+The example app's [`ValidationController`](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/example/src/main/java/org/higherkindedj/spring/example/controller/ValidationController.java) answers a failed `@Valid` request both ways: through the bridge, and through a `BindingResult`.
+~~~
+
+## Overview
+
+Two kinds of handler sit beside every endpoint that returns a `Validated`. Left to Spring, neither
+shares its vocabulary.
+
+A handler that takes a `@Valid @RequestBody` never sees a bad request. Spring rejects it before the
+method runs, with its own 400 in its own body shape. One endpoint then answers in two vocabularies,
+and the client meets Spring's first.
+
+A handler that renders a view, such as a Thymeleaf page or an htmx fragment of one, returns a view
+name. It cannot return the `Either` its service gave it, so it folds the `Either` by hand and sets
+the status by hand. Each such handler restates the error-to-status mapping the starter already owns.
+
+The starter closes both gaps. A failed `@Valid` request is written as the 422 leg, and a
+view-returning handler returns the `Either`.
+
+---
+
+## A failed `@Valid` request gets the 422 leg {#valid-requests}
+
+Add Bean Validation beside the starter:
+
+```kotlin
+implementation("org.springframework.boot:spring-boot-starter-validation")
+```
+
+Put the constraints on the request, as Bean Validation always has you do:
+
+<!-- verify -->
+```java
+public record UserRequest(
+        @NotBlank @Email String email,
+        @NotBlank String firstName,
+        @NotBlank String lastName) {}
+```
+
+The controller asks for validation with `@Valid` and returns what the service returns:
+
+<!-- verify -->
+```java
+@RestController
+@RequestMapping("/api/users")
+public class UserController {
+
+    private final UserService userService;
+
+    public UserController(UserService userService) {
+        this.userService = userService;
+    }
+
+    @PostMapping
+    public Either<DomainError, User> createUser(@Valid @RequestBody UserRequest request) {
+        return userService.create(request);
+    }
+}
+```
+
+A request with a bad email and an empty first name never reaches `createUser`. The client gets the
+body a returned `Invalid` of located `FieldError`s gets, at the same status:
+
+```json
+{
+  "valid": false,
+  "errors": [
+    {
+      "path": "email",
+      "segments": ["email"],
+      "message": "must be a well-formed email address"
+    },
+    {
+      "path": "firstName",
+      "segments": ["firstName"],
+      "message": "must not be blank"
+    }
+  ],
+  "errorCount": 2
+}
+```
+
+The status is 422, from `hkj.web.validation-field-error-status`. The messages are Hibernate
+Validator's defaults. The errors are sorted by path, so the same request always gets the same
+response. The example app's `POST /api/validation/signup` answers this way, and its
+`ValidationControllerIntegrationTest` asserts the response.
+
+The bridge does the job of a `@ControllerAdvice` that catches `MethodArgumentNotValidException` and
+builds a body. What it adds is the body: the one the [422 leg](../glossary/effect-paths.md#leg)
+writes, so a client reads every validation failure from one endpoint the same way. An advice your
+application already has keeps answering, as [The fine print](#the-fine-print) says.
+
+The bridge locates each failure where the client sent it:
+
+| The failure | Its path |
+|---|---|
+| A field of a `@Valid` body or form | The field's path, split into segments: `address.zip`, `lines.1.price` |
+| An element of a `@Valid` list body | The element's index, then the field: `1.price` |
+| A constrained request value, such as `@RequestParam("page-size") @Max(100) int size` | The name the request gives it: `page-size` |
+| An element of a constrained list value | The name, then the index: `tags.1` |
+| A constraint on the whole object, or on the whole body | Empty: `"path": ""` |
+
+A controller annotated `@Validated`, which validates its parameters through a proxy, gets the same
+treatment. So do Spring's own checks of a constrained parameter on any other controller.
+
+---
+
+## Keeping the failures on the railway {#binding-result}
+
+Declare a `BindingResult` straight after the `@Valid` parameter, and Spring hands the failures to
+your method instead of rejecting the request. `BindingResults.toValidated` turns them into a
+`Validated`, located exactly as the bridge locates them. Its `FieldError` is HKJ's
+`org.higherkindedj.hkt.validated.FieldError`, not Spring's `org.springframework.validation.FieldError`:
+
+<!-- verify -->
+```java
+@PostMapping("/check")
+public Validated<NonEmptyList<FieldError>, UserRequest> check(
+        @Valid @RequestBody UserRequest request, BindingResult result) {
+    return BindingResults.toValidated(request, result);
+}
+```
+
+The response is the one the bridge writes for the same request. The difference is that the failures
+are a value in your method, which you can combine with your own checks, or turn into a domain error, as
+[A `Left` that names its view](#view-carrier) does. `BindingResults.fieldErrors(result)` gives the same errors as a `List<FieldError>`.
+
+---
+
+## View-returning controllers return the `Either` {#view-returning-controllers}
+
+A `@Controller` method that renders a page has had to fold its result by hand:
+
+<!-- verify -->
+```java
+@GetMapping("/users/{id}")
+public String show(@PathVariable String id, Model model, HttpServletResponse response) {
+    return userService.findById(id).fold(
+        error -> {
+            int status = switch (error) {
+                case UserNotFoundError _ -> HttpStatus.NOT_FOUND.value();
+                case ValidationError _ -> HttpStatus.UNPROCESSABLE_CONTENT.value();
+                default -> HttpStatus.BAD_REQUEST.value();
+            };
+            response.setStatus(status);
+            model.addAttribute("error", error);
+            return "error";
+        },
+        user -> {
+            model.addAttribute("user", user);
+            return "users/show";
+        });
+}
+```
+
+The switch restates, for one controller, what `@ErrorStatus`, the resolvers and the mapping table
+already say for the whole application. Return the `Either` instead:
+
+<!-- verify -->
+```java
+@Controller
+public class UserPages {
+
+    private final UserService userService;
+
+    public UserPages(UserService userService) {
+        this.userService = userService;
+    }
+
+    @GetMapping("/users/{id}")
+    public Either<DomainError, String> show(@PathVariable String id, Model model) {
+        return userService.findById(id)
+            .map(user -> {
+                model.addAttribute("user", user);
+                return "users/show";
+            });
+    }
+}
+```
+
+One status changes on the way. The switch gave `ValidationError` a 422, but the class-name rule
+gives a name containing `Validation` a 400. Put `@ErrorStatus(422)` on `ValidationError` to keep
+the 422, and every handler that returns one gets it.
+
+A `Right` renders its view, exactly as returning the `String` would, a `redirect:` included. A `Left`
+takes the status it would have as JSON, through the same
+[order of resolution](spring_boot_integration.md#error-status-mapping), and its headers. It then
+renders a view with the error in the model:
+
+```mermaid
+flowchart TD
+    accTitle: How a view-returning handler's Either is rendered
+    accDescr: The handler returns an Either of a domain error or a view name. A Right renders its view. A Left takes its status from the error status mapping and its headers from the error. If the Left is a ViewCarrier, the view it names is rendered; otherwise the configured error view is rendered.
+    H["handler returns<br/>Either&lt;DomainError, String&gt;"] --> R{"Right?"}
+    R -->|yes| V["render the Right's view"]
+    R -->|no| S["status from the error status mapping<br/>headers from the error"]
+    S --> W{"Left is a ViewCarrier?"}
+    W -->|yes| V2["render the view it names"]
+    W -->|no| V3["render hkj.web.either.error-view"]
+
+    classDef wire fill:#8caaee,stroke:#1e66f5,color:#232634
+    classDef domain fill:#a6d189,stroke:#40a02b,color:#232634
+    classDef error fill:#e78284,stroke:#d20f39,color:#232634
+    classDef decision fill:#e5c890,stroke:#df8e1d,color:#232634
+    class H wire
+    class R,W decision
+    class V domain
+    class S,V2,V3 error
+```
+
+In words: a `Right` is a page, and a `Left` is a page with the error's status, either the one it
+names or the error view.
+
+The handler renders views because it has no `@ResponseBody`, and the `Either`'s `Right` is a view
+name. A `ModelAndView`, a `View` or Spring's `FragmentsRendering` works too, and so does the
+`EitherPath` of any of them. On a `@RestController`, the same `Either<DomainError, String>` is still
+written as JSON.
+
+The model a `Left` renders with holds everything the handler put in it, and three attributes more:
+
+| Attribute | Holds |
+|---|---|
+| `left` | The `Left` value itself |
+| `status` | The status the response is written with, as an `int` |
+| `error` | The status's reason phrase, such as `Not Found` |
+
+The error view is `error` unless `hkj.web.either.error-view` names another. Spring Boot gives its own
+error page the same view name, and its `status` and `error` attributes mean what Boot's do. A plain
+`error` template therefore renders a `Left` too. Boot's per-status templates, such as
+`error/404.html`, are found only by Boot's own error controller, so give the application an `error`
+template, or name one with `hkj.web.either.error-view`. With neither, Spring Boot's fallback page
+renders, at the `Left`'s status. A template written for a `Left` reads it
+from `left`; one that read the error from `error`, as the handler before did, reads `left` now. The
+three attributes replace any the handler put in the model under the same names.
+
+### A `Left` that names its view {#view-carrier}
+
+A failed form should come back as the same form, with its errors beside the fields. Give the
+rejection the view to render by implementing `ViewCarrier`:
+
+<!-- verify -->
+```java
+public record FormRejected(NonEmptyList<FieldError> errors, String viewName)
+        implements DomainError, ViewCarrier, HttpStatusCarrier {
+
+    @Override
+    public int httpStatus() {
+        return 422;
+    }
+}
+```
+
+The form handler then reads as its REST sibling does. The failures stay on the railway through
+`BindingResults`, become a `FormRejected` that names the form, and a saved user redirects:
+
+<!-- verify -->
+```java
+@PostMapping("/users/{id}")
+public Either<DomainError, String> update(
+        @PathVariable String id,
+        @Valid @ModelAttribute UserRequest form,
+        BindingResult result) {
+    return BindingResults.toValidated(form, result)
+        .toEither()
+        .<DomainError>mapLeft(errors -> new FormRejected(errors, "users/edit"))
+        .flatMap(valid -> userService.update(id, valid))
+        .map(user -> "redirect:/users/" + user.id());
+}
+```
+
+Spring keeps the `BindingResult` in the model, so the form's template shows each field's error as it
+always has. `ViewCarrier`, like `HttpStatusCarrier`, is in `hkj-spring-boot-http`, which depends on
+nothing from Spring, so an error type in a shared module can implement it.
+
+~~~admonish tip title="You can ship now"
+A REST endpoint answers a failed `@Valid` request with the located 422, and a page controller
+returns its service's `Either` with no status code of its own. The rest of the page is for when you
+need it.
+~~~
+
+---
+
+## The fine print {#the-fine-print}
+
+The bridge answers for a handler that writes a body, and leaves every other failure as Spring
+handles it:
+
+| The handler, or the failure | Who answers |
+|---|---|
+| `@ResponseBody`, so every `@RestController` | The bridge |
+| A `ResponseEntity` | The bridge |
+| An Effect Path, `Either` or `Validated` the starter writes as JSON | The bridge |
+| A handler that renders a view | Spring: 400, or 500 for a `@Validated` controller; declare a [`BindingResult`](#binding-result) to keep the failures |
+| Your own return-value handler, for a method without `@ResponseBody` | Spring, unless the handler implements `BodyWritingHandler` and says it writes a body |
+| A failed return value, such as `@NotBlank` on the method | Spring, with its 500: the server is at fault |
+| A violation raised by another bean, such as a service | Spring, with its 500: the client did not cause it |
+| A body that is not valid JSON, or does not fit the request type | Spring, with its 400 |
+| A request value of the wrong type, such as `?page=abc` for an `int` | Spring, with its 400 |
+| A required request value that is missing | Spring, with its 400 |
+
+The last three are failures to read the request, which come before validation, so the bridge does
+not see them.
+
+- **Your own `@ExceptionHandler` still wins.** The bridge runs after every `@ExceptionHandler` method,
+  and before Spring's own handling of these exceptions. A catch-all such as
+  `@ExceptionHandler(Exception.class)` counts. Narrow or delete yours to let the bridge answer.
+- **An advice that extends `ResponseEntityExceptionHandler` answers too.** That class handles
+  `@Valid` failures itself, so the bridge never sees them. Spring Boot's problem-details handler, on
+  when `spring.mvc.problemdetails.enabled` is set, is one of these. Neither handles a `@Validated`
+  controller's `ConstraintViolationException`, which still reaches the bridge.
+- **Turn the bridge off with `hkj.web.bean-validation-bridge-enabled: false`.** Spring answers
+  again: 400, or 500 for a `@Validated` controller. Set `hkj.web.validation-field-error-status` to
+  change the status the bridge shares with the 422 leg.
+- **A message is the constraint's own text.** The bridge does not look its code up in
+  `messages.properties`. Bean Validation has already interpolated it, so change it where Bean
+  Validation reads it, in the constraint's `message`.
+- **An unconvertible form field gets a fixed message.** It reads "could not be converted to the
+  expected type", since Spring's own message for it names Java types, which a client should not see.
+- **htmx does not swap a 4xx response by default.** A form a `Left` re-renders at 422 then never
+  reaches the page. Allow 422 in htmx's
+  [`responseHandling`](https://htmx.org/docs/#response-handling), or give the rejection the status
+  200 through `HttpStatusCarrier`.
+
+A view-returning handler's `Left` renders as the error view does, with three exceptions:
+
+| The `Left` | What the response is |
+|---|---|
+| Names a `redirect:` view | The redirect, with the `Left`'s headers but no error status and none of the three attributes; carry a message across it with flash attributes |
+| Has the status 204, 205 or 304 | The status and headers, with no view, as a JSON `Left` with that status gets no body |
+| Is a one-shot `Iterable`, such as a stream's iterator | Its view, with the `Left` already read for its status; give a view a `Left` it can read again, such as a `List` |
+
+---
+
+~~~admonish info title="Key Takeaways"
+* **One vocabulary per endpoint.** A failed `@Valid` request gets the body and status a returned `Invalid` of `FieldError`s gets.
+* **`BindingResults.toValidated` keeps the failures as a value.** Declare a `BindingResult` and stay on the railway.
+* **A page controller returns its `Either`.** A `Right` renders its view; a `Left` gets its status, its headers and an error view.
+* **`ViewCarrier` lets a `Left` choose its view**, such as the form it came from.
+~~~
+
+~~~admonish tip title="See Also"
+- [The 422 leg](spring_boot_integration.md#the-422-leg): the response the bridge shares
+- [Error Status Mapping](spring_boot_integration.md#error-status-mapping): how a `Left` gets its status, for JSON and for a view
+- [Configuration](spring_boot_integration.md#configuration): every `hkj.web.*` key
+~~~
+
+---
+
+**Previous:** [Spring Boot Integration](spring_boot_integration.md)
 **Next:** [Declarative HTTP Clients](declarative_http_clients.md)
 
 <!-- Source: spring/declarative_http_clients.md -->
@@ -2287,7 +2666,7 @@ interface AnyErrorApi<E> extends CrudApi<E, UserDto, String> {}
 ~~~admonish warning title="Common Mistakes"
 - **The starter without the processor.** The interface compiles, nothing is generated, and startup fails with `required a bean of type 'com.example.UserClientApi' that could not be found`. Add `hkj-spring-boot-client-processor` to the processor path, as [Step 1](#step-1-add-the-starter) shows.
 - **A sealed error type with no `@JsonTypeInfo`.** Jackson cannot pick the subtype, so decoding fails. Add the type info, or use a concrete error type.
-- **Client interfaces outside the component scan.** If your `@HkjHttpClient` interfaces are not under your `@SpringBootApplication`'s scanned packages, the generated configuration is not picked up and Spring never creates the proxy. Add an explicit `@ImportHttpServices(basePackages = "...")`.
+- **Client interfaces outside the component scan.** If your `@HkjHttpClient` interfaces are not under your `@SpringBootApplication`'s scanned packages, the generated configuration is not picked up and Spring never creates the proxy. Add `@ImportHttpServices(basePackages = "...")`.
 - **Expecting a transport failure to become a `Left`.** Connection-refused and timeout are not domain errors; they propagate. Use the `VTaskPath` variant and `runSafe()` to capture them as the failure arm of `Try<Either<E, T>>`.
 - **A base read from a class file needs `-parameters`.** The processor names a bare `@PathVariable` after its parameter. Without the flag it refuses the binding: `cannot name the binding of`. Compile the base with it, write the name, as `@PathVariable("id")`, or redeclare the method. That covers a jar's interface, and a base your [incremental build](../tooling/manual_setup.md#incremental-compilation) did not recompile.
 - **Inheriting methods from a precompiled base.** A jar built against 0.4.10 or earlier carries none of its `@OnStatus` overrides, discarded when it was compiled, so its methods ignore them until it is rebuilt. Wherever the base is compiled, a module declaring `@OnStatus` should expose `hkj-spring-boot-client` to the modules that use it (Gradle's `api`): its class files name the annotation, and a module compiling against them without it warns under `-Xlint:all`, which fails a `-Werror` build.
@@ -2311,7 +2690,7 @@ interface AnyErrorApi<E> extends CrudApi<E, UserDto, String> {}
 
 ---
 
-**Previous:** [Spring Boot Integration](spring_boot_integration.md)
+**Previous:** [Bean Validation and Views](bean_validation_and_views.md)
 **Next:** [Migrating to Functional Errors](migrating_to_functional_errors.md)
 
 <!-- Source: spring/migrating_to_functional_errors.md -->
@@ -2765,6 +3144,10 @@ public class UserController {
 - ✅ Better user experience (fix all issues in one go)
 - ✅ Validation logic is composable and testable
 - ✅ No special exception types needed
+
+~~~admonish tip title="Keeping `@Valid`"
+Bean Validation constraints need not go. A failed `@Valid` request already gets the located 422 a returned `Validated` gets, and a `BindingResult` turns the failures into a `Validated` you can combine with your own checks. [Bean Validation and Views](bean_validation_and_views.md) shows both.
+~~~
 
 ### Migration Steps
 
