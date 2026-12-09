@@ -56741,6 +56741,7 @@ When the processor cannot write correct code for a spec, it refuses at compile t
 | [`method '…' names '…', which cannot be reached from`](#cannot-be-reached) | A member names a type its package cannot see |
 | [`record component '…' of '…' names '…', which cannot be reached from`](#component-cannot-be-reached) | A mapped type is hidden from the spec's package |
 | [`holds the generated`](#impl-constant-on-a-spec) | **Warning.** A spec or mix-in holds its Impl in a constant |
+| [`generated nothing for '…', which names …Impl: no round wrote it`](#names-a-waiting-specs-impl) | A spec names the Impl of a spec that is never generated |
 
 **[Optional fields](#optional-fields)**
 
@@ -57475,6 +57476,50 @@ record WarehouseDto(String code, int bays) {}
 @GenerateMapping
 interface WarehouseMapping extends MappingSpec<Warehouse, WarehouseDto> {
   WarehouseMappingImpl MAPPER = WarehouseMappingImpl.INSTANCE;
+}
+```
+~~~
+
+### `generated nothing for 'X', which names YImpl: no round wrote it, as Y, the spec it is generated from, cannot be generated before X is` {#names-a-waiting-specs-impl}
+
+The spec names another spec's Impl where the processor reads it, such as a default method's return type, and that spec names this one's in turn, directly or through other specs. A spec waits for the round that writes such an Impl, since before then the processor would read it as any type at all, so neither is written. Where the other spec waits for something else that never came, the message says it `waits too`. javac also reports the named Impl as `cannot find symbol`. After an earlier error, or a warning under `-Werror`, the message is not given, since that ended the rounds.
+
+**Fix.** Use the spec interface as the type in place of its Impl, as in `default QuayMapping quays() { return QuayMappingImpl.INSTANCE; }`: no spec waits for what a method body names. A `static` or `private` method works too, as the Impl does not inherit it. Where the message says `waits too`, correct what that spec waits for, and both are generated.
+
+```
+@GenerateMapping: generated nothing for 'BerthMapping', which names QuayMappingImpl: no round
+wrote it, as QuayMapping, the spec it is generated from, cannot be generated before BerthMapping
+is. A spec waits for the round that writes another spec's Impl it names, since the processor
+would read that Impl as any type at all before then, so specs naming each other's Impl wait for
+each other. Use the spec interface QuayMapping as the type where BerthMapping names
+QuayMappingImpl; a method body may keep QuayMappingImpl.
+```
+
+The rule: [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate).
+
+~~~admonish example title="A declaration that produces it" collapsible=true
+<!-- verify:rejects "no round wrote it" -->
+```java
+record Berth(String code) {}
+
+record BerthDto(String code) {}
+
+@GenerateMapping
+interface BerthMapping extends MappingSpec<Berth, BerthDto> {
+  default QuayMappingImpl quays() {
+    return QuayMappingImpl.INSTANCE;
+  }
+}
+
+record Quay(String name) {}
+
+record QuayDto(String name) {}
+
+@GenerateMapping
+interface QuayMapping extends MappingSpec<Quay, QuayDto> {
+  default BerthMappingImpl berths() {
+    return BerthMappingImpl.INSTANCE;
+  }
 }
 ```
 ~~~
@@ -60214,7 +60259,7 @@ class OrderTracking {
 
 ### `cannot find symbol: class XMappingImpl` {#no-impl-class}
 
-The generated Impl does not exist. Most often the spec was refused, which writes no Impl, so every use of it reports this too. It is missing too where the spec waited for a type or constant another processor was to write, and it never came. javac then also reports that type or constant as `cannot find symbol`, as [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate) explains.
+The generated Impl does not exist. Most often the spec was refused, which writes no Impl, so every use of it reports this too. It is missing too where the spec waited for something that never came: a type or constant another processor was to write, or [another spec's Impl](#names-a-waiting-specs-impl). javac then also reports that type or constant as `cannot find symbol`, as [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate) explains.
 
 **Fix.** If the build also printed a `@GenerateMapping:` error, fix that first. If javac reports a type or constant the spec names as `cannot find symbol`, supply it, for example by adding the processor that writes it to the processor path. Otherwise annotate the spec, and check that `hkj-processor` is on the annotation processor path, not only the compile classpath. Called as `AuthorMappingImpl.INSTANCE.build(...)`, the same cause reads `package AuthorMappingImpl does not exist`.
 
@@ -94025,6 +94070,17 @@ A mapping may name a type another annotation processor writes in the same compil
 
 If the type never appears, as when its processor is missing from the processor path, the spec generates nothing, nor does a spec nesting it. javac names what is missing, and code that uses the spec's `Impl` reports that `Impl` missing too; supply the type and both errors go.
 
+A spec may also name an `Impl` the mapping processors write, its own or another spec's:
+
+| A spec naming | What the mapping processors do |
+|---|---|
+| Its own `Impl` | Generate it without waiting, since nothing writes that `Impl` first |
+| Another spec's `Impl`, in a `static` or `private` method, or in a method body | Generate it without waiting, since the processor never reads those |
+| Another spec's `Impl`, in a default method's signature or a type the spec maps | Generate it once that `Impl` is written; a spec nesting it, or sharing a type with it, is generated meanwhile |
+| The `Impl` of a spec that names this one's there, directly or through other specs | Generate none of them, and [say so](../mapping/compiler_errors.md#names-a-waiting-specs-impl): use the spec interface as the type there instead |
+
+In Gradle's [incremental build](#incremental-compilation), javac may never resolve an `Impl` that a class file named before a round wrote it, so a spec waits for an `Impl` only until a round writes it. A component of that type is then read as javac leaves it, and may fail in the generated code where a clean build gives the processor's own message.
+
 ## Optics over types other processors generate {#optics-over-types-other-processors-generate}
 
 The optics generators wait in the same way. A type carrying `@GenerateLenses`, `@GenerateFocus`, `@GeneratePrisms`, `@GenerateGetters`, `@GenerateSetters`, `@GenerateFolds` or `@GenerateTraversals`, or a `@GenerateIsos` method, that names a type not written yet is generated once that type exists. So is one that reads a constant such a type declares, as `@GenerateLenses(targetPackage = Packages.OPTICS)` does. In a clean build, the generated class is exactly what it would be were the type written by hand.
@@ -105176,6 +105232,8 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 ## Mapping {#mapping}
 
 - **`StandardCodecs.bigDecimal()` refuses a source longer than 1,000 characters** ([#1731](https://github.com/higher-kinded-j/higher-kinded-j/issues/1731)). Parsing a long number and rendering it back cost time that grows faster than its length, so a megabyte of digits kept a thread busy for seconds. A longer source is now a rejection, before it is parsed.
+- **A spec naming another spec's `Impl` waits until that `Impl` is written** ([#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775)). A component or leaf of that type then maps as it would with the `Impl` on the classpath, or gets the processor's own message, rather than failing in generated code. Specs naming each other's `Impl` this way [stop the build](#build-changes). See [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate).
+- **A spec whose `static` or `private` method names a type another processor writes is generated in Gradle's incremental build** ([#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775)). The generated `Impl` does not inherit such a method, so the spec no longer waits for that type, which an incremental build never supplies to a spec it did not recompile. See [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate).
 
 ---
 
@@ -105266,6 +105324,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 | Area | Now fails the build | Do this | Issue |
 |---|---|---|---|
 | Effect Paths | A record pattern that takes `RetryEvent` apart into four components | Add a fifth, for `delaySource` | [#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800) |
+| Mapping | Specs naming each other's `Impl`, directly or through others, in a default method's signature or a type each maps | Use the spec interface as the type there, or move the name into a `static` method | [#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775) |
 
 ### Deprecated for removal in 0.8.0 {#deprecated}
 
