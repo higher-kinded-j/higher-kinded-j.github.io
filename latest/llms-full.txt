@@ -56,6 +56,14 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 `#maybe.orNull(page.previous)?.title` reads a value that may not be there, with no controller unwrapping it to `null`. The `hkj-spring/thymeleaf-example` tour shows it in a browser, with htmx.
 
 </div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Optics</span>
+
+**[`Edits.diff` turns two full values into edits that say what changed](optics/multi_edit.md#from-two-full-values-editsdiff)**
+
+`Edits.diff(stored, submitted, SKU, QUANTITY, PRICE)` gives one `Change` per field that differs. The list is the write-back for a merge after a re-read, and each change's path and two values are its audit row.
+
+</div>
 </section>
 
 ---
@@ -962,6 +970,7 @@ Compile-time domain ↔ wire codecs, generated from a spec interface you own:
 | `updateFrom(message, mask)` | A protobuf-java message's update: applies the fields its `FieldMask` names | [`UpdateSpec`](mapping/beans.md#a-patch-through-its-fieldmask) |
 | `StandardCodecs.uuid()`, `localDate()`, `enumByName(...)`, ... | Stock `ValidatedPrism` leaves for identifiers, dates, enums, money | [Standard codecs](mapping/codecs.md#standard-codecs) |
 | `Edits.accumulate(...)` | Hand-written validated multi-edit (irregular PATCH shapes) | [Many Edits at Once](optics/multi_edit.md) |
+| `Edits.diff(prior, next, fields...)` | Two full values into edits that record what changed | [From two full values](optics/multi_edit.md#from-two-full-values-editsdiff) |
 | `MappingLaws.assertMappingLaws(...)` | Law-check any generated mapping in one test call | [hkj-test](tooling/test_assertions.md#optic-laws) |
 
 ---
@@ -21586,6 +21595,7 @@ _Apply several edits as one update, or check a REST `PATCH` and report every bad
 - Write a sparse update, where a `null` field means "leave it alone", with no `if` per field
 - Check every field of a REST `PATCH` with `Edits.accumulate`, and report all the bad ones together
 - Edit fields a record's constructor checks together, so it sees only the final values
+- Compare two full values with `Edits.diff`, and get edits that also say what changed
 ~~~
 
 ~~~admonish example title="See Example Code"
@@ -21626,7 +21636,7 @@ The `org.higherkindedj.optics.edit` package folds all of that into two operation
 | `Edits.combine(...)` | every edit is always safe (no validation) | one reusable `Update<S>` |
 | `Edits.accumulate(...)` | some edits validate their input (a REST `PATCH`) | a patch you apply to get `Validated<NonEmptyList<FieldError>, S>` |
 
-Those are the whole API, with one more form of `accumulate` for [fields a constructor checks together](#fields-a-constructor-checks-together). The rest of this page is how each one behaves, and how the compiler keeps a validating edit from slipping into `combine` by accident.
+Those are the whole API for a request, with one more form of `accumulate` for [fields a constructor checks together](#fields-a-constructor-checks-together). When you hold two full values and no request, [`Edits.diff`](#from-two-full-values-editsdiff) makes the edits that either entry point takes. The rest of this page is how each one behaves, and how the compiler keeps a validating edit from slipping into `combine` by accident.
 
 ---
 
@@ -21765,11 +21775,12 @@ When the request DTO's fields line up one-to-one with a domain record, the commo
 ```mermaid
 flowchart TD
     accTitle: How combine and accumulate tell the edits apart
-    accDescr: parseIfPresent makes a FallibleEdit, which may fail. set, modify and the IfPresent forms make an Edit, which cannot fail, and every Edit is also a FallibleEdit. Edits.combine takes only Edits, so a FallibleEdit there is a compile error; Edits.accumulate takes both.
+    accDescr: parseIfPresent makes a FallibleEdit, which may fail. set, modify and the IfPresent forms make an Edit, which cannot fail, and every Edit is also a FallibleEdit. Edits.diff makes a Change, which is an Edit too. Edits.combine takes only Edits, so a FallibleEdit there is a compile error; Edits.accumulate takes both.
     FE["FallibleEdit&lt;S&gt;<br/>may fail: carries Validated&lt;NEL&lt;FieldError&gt;, Update&lt;S&gt;&gt;"]
     ED["Edit&lt;S&gt;<br/>cannot fail: carries the Update&lt;S&gt; directly"]
     P["FallibleEdit.Parsed<br/>from parseIfPresent"] --> FE
     I["Edit.Infallible<br/>from set, modify, …IfPresent"] --> ED
+    CH["Change<br/>from Edits.diff"] --> ED
     ED --> FE
 
     C["Edits.combine(Edit…)<br/>only pure edits fit:<br/>a FallibleEdit is a compile error"]
@@ -21779,7 +21790,7 @@ flowchart TD
 
     classDef tier fill:#a6d189,stroke:#40a02b,color:#232634
     classDef out fill:#a6d189,stroke:#40a02b,color:#232634
-    class FE,ED,P,I tier
+    class FE,ED,P,I,CH tier
     class C,A out
 ```
 
@@ -21903,6 +21914,46 @@ Where this lives: [Semantics: validate everything, then write once](#semantics-v
 
 ---
 
+## From two full values: `Edits.diff` {#from-two-full-values-editsdiff}
+
+A sparse request names the fields to write. Some writers have no such request. A form submits a whole line, and a merge re-reads the stored line and works out a new one. Each holds two full values, and still wants what the PATCH has: one update that writes only what changed, and a list of the changes for the history.
+
+`Edits.diff(prior, next, fields...)` compares the two values at each path you list. It returns one `Change` for each field that differs, in the order you listed them. Here `stored` is the line a form loaded, and `submitted` is what it sends back, with a new quantity and price. Meanwhile another writer has renamed the line, so `reRead` carries a new SKU:
+
+``` java
+    LineItem stored = new LineItem("LAMP", 1, new BigDecimal("40.00"));
+    LineItem submitted = new LineItem("LAMP", 4, new BigDecimal("45.00"));
+    LineItem reRead = new LineItem("LAMP-B", 1, new BigDecimal("40.00")); // renamed meanwhile
+
+    List<Change<LineItem, ?>> changes = Edits.diff(stored, submitted, SKU, QUANTITY, PRICE);
+    // [quantity: 1 -> 4, price: 40.00 -> 45.00]
+
+    // each change names its field, for a history row
+    List<String> changed = changes.stream().map(Change::pathString).toList();
+    // [quantity, price]
+
+    // each change is an edit: on a line renamed since it was read, only those two are written
+    LineItem saved = Edits.combine(changes).apply(reRead);
+    // LineItem[sku=LAMP-B, quantity=4, price=45.00]
+```
+
+A `Change` is two things at once:
+
+- **It records what changed.** `pathString()`, `before()` and `after()` are the line a history keeps, and `toString()` joins them as `quantity: 1 -> 4`. In a list over several fields the two values read as `Object`, since each change has its own type.
+- **It is a pure `Edit`** that sets `after` at its path. A list of changes goes to `Edits.combine` or `Edits.accumulate` as hand-written edits do.
+
+A sparse PATCH gets the same history by comparing the stored line with the patched one. A create has no stored value to compare with. Compare it with a default value, and expect no change for a field the default already holds.
+
+A field you leave out of the list is neither compared nor written, and nothing reports it. Keep the list beside the record, and hold it with a test that replays one value onto another.
+
+A comparison and a sparse request part on a field sent back unchanged. A request that resubmits the SKU still writes it with `setIfPresent`, over the rename. The comparison sees no difference in the SKU and leaves the rename alone.
+
+The writes still go one field at a time. For fields a constructor checks together, compare the unchecked value on each side, `bounds.get(prior)` and `bounds.get(next)`. Pass those changes to [`Edits.accumulate(bounds, …)`](#fields-a-constructor-checks-together), which builds the record once.
+
+[What a comparison promises](#what-a-comparison-promises) has its rules, and says which paths fit.
+
+---
+
 ## The fine print {#the-fine-print}
 
 ### When the constructor refuses {#when-the-constructor-refuses}
@@ -21919,6 +21970,22 @@ The edits validate exactly as they do in `accumulate`, and their errors are repo
 
 The edits' errors are located relative to the focus. Where the focus is a nested component rather than the source's own fields, add the component's name to each edit with `.at("band")`, so their errors and the source agree on where they are.
 
+### What a comparison promises {#what-a-comparison-promises}
+
+Three rules hold for the changes [`Edits.diff`](#from-two-full-values-editsdiff) returns. They assume paths over separate parts of the value, or one inside another. A path computed from several parts, such as a total, can compare equal while one of its terms differs, and writing that term then changes the total.
+
+| Rule | What it says |
+|---|---|
+| Replay | Applied to `prior`, the changes give every listed field its value in `next`. List every field and the result equals `next` |
+| Identity | Where every listed field compares equal there are no changes, and nothing is written |
+| Locality | Applied to any other value, the changes write the fields that differed and leave everything outside them as that value has it |
+
+The paths you list set the depth. `OrderFocus.customer()` reports a customer that differs as one change, and writes the whole customer. `OrderFocus.customer().email()` reports and writes the email alone.
+
+Each path is a `FocusPath`, which reads one value. The generated path for a collection such as a `List` or a `Set`, for an `Optional` or a `Maybe`, or for a `@Nullable` field reaches inside it, so it does not fit. Nor does the path for any other container the companion steps into, such as an `Either`. To compare such a field whole, wrap its lens from the `Lenses` class and name it, as in `FocusPath.of(OrderLenses.lines(), "lines")`. Add `@GenerateLenses` if the record lacks it. Without the name, the change has no path to report.
+
+Two values are compared with `equals`, so `40.0` and `40.00` are different `BigDecimal` prices. An array has no `equals` of its own, so keep a `List` where a field is compared.
+
 ---
 
 ~~~admonish info title="Key Takeaways"
@@ -21928,10 +21995,11 @@ The edits' errors are located relative to the focus. Where the focus is a nested
 * **A patch validates first, then writes once.** Validation never sees the source, and the writes run left to right only when every edit passed.
 * **Overlapping paths see earlier writes.** Fields that must change together belong in one atomic edit, such as `Lens.paired`.
 * **`Edits.accumulate(focus, …)` builds the record once.** A constructor that checks fields against each other sees only the final values, and its refusal is an `Invalid`.
+* **`Edits.diff` turns two full values into edits.** Each `Change` writes one field that differs, and records its path and both values.
 ~~~
 
 ~~~admonish info title="Hands-On Learning"
-Practise the whole model in [Tutorial 24: Multi-Edit and Sparse Updates](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/tutorial/optics/Tutorial24_MultiEdit.java) (5 exercises): pure folds, sparse patches, and the all-errors-at-once validated PATCH.
+Practise combined edits, sparse patches and the all-errors-at-once validated PATCH in [Tutorial 24: Multi-Edit and Sparse Updates](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/tutorial/optics/Tutorial24_MultiEdit.java) (5 exercises).
 ~~~
 
 ~~~admonish tip title="See Also"
@@ -104157,7 +104225,7 @@ Lens<UserProfile, Optional<Integer>> themeLens =
 
 ## Edits
 
-**Definition:** A sparse, accumulating multi-edit over optics. `Edits.combine(...)` folds several pure edits (`set`, `modify`) into one reusable [Update](type-classes.md#update) at compile time; a fallible edit is rejected there, so a validation failure can never be silently dropped. `Edits.accumulate(...)` adds the validated REST-`PATCH` shape: it mixes pure and fallible edits, reports every bad field at once (each located as a [FieldError](#fielderror)), and applies the writes only if all validated. The `…IfPresent` factories treat `null` as absent, which is what makes a patch sparse.
+**Definition:** A sparse, accumulating multi-edit over optics. `Edits.combine(...)` folds several pure edits (`set`, `modify`) into one reusable [Update](type-classes.md#update) at compile time; a fallible edit is rejected there, so a validation failure can never be silently dropped. `Edits.accumulate(...)` adds the validated REST-`PATCH` shape: it mixes pure and fallible edits, reports every bad field at once (each located as a [FieldError](#fielderror)), and applies the writes only if all validated. The `…IfPresent` factories treat `null` as absent, which is what makes a patch sparse. `Edits.diff(prior, next, fields...)` compares two full values into `Change`s: pure edits that also record their path and both values.
 
 **Example:**
 <!-- verify -->
@@ -105551,6 +105619,14 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 `#maybe.orNull(page.previous)?.title` reads a value that may not be there, with no controller unwrapping it to `null`. The `hkj-spring/thymeleaf-example` tour shows it in a browser, with htmx.
 
 </div>
+<div class="hkj-spotlight-card">
+<span class="hkj-spotlight-chip">Optics</span>
+
+**[`Edits.diff` turns two full values into edits that say what changed](../optics/multi_edit.md#from-two-full-values-editsdiff)**
+
+`Edits.diff(stored, submitted, SKU, QUANTITY, PRICE)` gives one `Change` per field that differs. The list is the write-back for a merge after a re-read, and each change's path and two values are its audit row.
+
+</div>
 </section>
 
 ~~~admonish info title="At a glance"
@@ -105579,6 +105655,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 
 ## Optics {#optics}
 
+- **`Edits.diff` compares two full values into edits that say what changed** ([#815](https://github.com/higher-kinded-j/higher-kinded-j/issues/815)). Each field that differs becomes a `Change`: a pure `Edit` that also records its path and both values. A merge after a re-read can then share a sparse PATCH's write-back, and the changes are the audit history. See [From two full values](../optics/multi_edit.md#from-two-full-values-editsdiff).
 - **Generated optics leave off type-use annotations the classpath's version cannot take** ([#1749](https://github.com/higher-kinded-j/higher-kinded-j/issues/1749)). One leaving a member of a missing type to its default used to fail the generated file, as did one whose `@Target` leaves out `TYPE_USE` or names an `ElementType` constant this JDK lacks. Each is now left off. See [Production Readiness](../optics/production_readiness.md#build-time-impact).
 - **Generated optics leave off a type-use annotation whose class value its member no longer takes** ([#1585](https://github.com/higher-kinded-j/higher-kinded-j/issues/1585)). A record compiled against another version of the annotation, whose `Class` member now has a narrower bound, gave optics that did not compile. The annotation is now left off. A generator plugin gets the same through `GenerationContext`. See [Build-time impact](../optics/production_readiness.md#build-time-impact).
 - **`@GeneratePrisms` covers an enum whose constants have bodies** ([#1711](https://github.com/higher-kinded-j/higher-kinded-j/issues/1711)). A constant with a body makes its enum implicitly sealed, so the generated `XPrisms` class had no prisms at all. It now has one for each constant, as `@ImportOptics` already gave. `@GenerateErrorEnvelope` now refuses such an enum variant as an enum, rather than as a sub-hierarchy to flatten.
@@ -105673,6 +105750,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 | Effect Paths | A record pattern that takes `RetryEvent` apart into four components | Add a fifth, for `delaySource` | [#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800) |
 | Optics | A `@ViaConstructor` `parameterOrder` that passes another value to a constructor parameter `geteMail()` reads, or, with `-Werror`, one that leaves that parameter out | Write the order the message offers; where the constructor derives the value on purpose, annotate the lens `@SuppressWarnings("shorter-constructor")` | [#1291](https://github.com/higher-kinded-j/higher-kinded-j/issues/1291) |
 | Mapping | In Gradle's incremental build, a spec whose domain or wire type, merge source or target, or the signature of a method its `Impl` inherits names a type another processor writes, which built before without its `Impl` | Build from clean, declare that type in source, or have its processor write it in a source set of its own | [#1793](https://github.com/higher-kinded-j/higher-kinded-j/issues/1793) |
+| Optics | An exhaustive `switch` over an `Edit` or a `FallibleEdit` that names `Edit.Infallible` and has no case for `Change` | Add a case for `Change`, the edit `Edits.diff` makes, or match `Edit` itself | [#815](https://github.com/higher-kinded-j/higher-kinded-j/issues/815) |
 | Mapping | Specs naming each other's `Impl`, directly or through others, in a default method's signature or a type each maps | Use the spec interface as the type there, or move the name into a `static` method | [#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775) |
 
 ### Deprecated for removal in 0.8.0 {#deprecated}
