@@ -482,23 +482,25 @@ Here's that order processing code rewritten with Effect Paths:
 <!-- verify -->
 ```java
 public EitherPath<OrderError, Order> processOrder(String userId, OrderRequest request) {
-    User user = userRepository.findById(userId).orElse(User.anonymous());
-
     return Path.maybe(userRepository.findById(userId))
         .<OrderError>toEitherPath(new OrderError.UserNotFound(userId))
-        .via(found -> Path.either(validator.validate(request))
-            .mapError(OrderError.ValidationFailed::new))
-        .via(validated -> Path.either(inventoryService.check(request.getItems()))
-            .mapError(OrderError.InventoryError::new))
-        .via(inventory -> Path.tryOf(() -> paymentService.charge(user, inventory.getTotal()))
-            .toEitherPath(OrderError.PaymentFailed::new))
-        .via(payment -> Path.right(createOrder(user, request, payment)));
+        .via(user -> Path.either(validator.validate(request))
+            .<OrderError>mapError(OrderError.ValidationFailed::new)
+            .via(validated -> Path.either(inventoryService.check(request.getItems()))
+                .mapError(OrderError.InventoryError::new))
+            .via(inventory -> Path.tryOf(() -> paymentService.charge(user, inventory.getTotal()))
+                .toEitherPath(OrderError.PaymentFailed::new))
+            .via(payment -> Path.right(createOrder(user, request, payment))));
 }
 ```
 
-The nesting has gone. Each step follows the same pattern: transform or chain,
+The pyramid has gone. Each step follows the same pattern: transform or chain,
 handle errors consistently, let failures propagate automatically. The business
-logic reads top-to-bottom instead of outside-in.
+logic reads top-to-bottom instead of outside-in. The later steps sit one level in,
+inside the lookup's `via`, so `user` is in scope for the payment and the order. The
+`.<OrderError>` before `mapError` types that inner chain on `OrderError`, so a later
+step can fail with another variant; see
+[A chain typed on one variant](compiler_errors.md#a-chain-typed-on-one-variant).
 
 For longer pipelines where later steps need results from earlier ones (not just
 the immediately preceding step), [`ForPath`](forpath_comprehension.md)
@@ -769,7 +771,7 @@ EitherPath<AppError, String> shouted = name.map(value -> value.toUpperCase());
 
 ## Getting Back to Standard Java
 
-You are never locked in. Every Path type unwraps to a standard Java value with `.run()`, and `.fold()` gives you full control over both tracks, with the failure function first:
+You are never locked in. Most Paths unwrap with `.run()` to the type they wrap. On a Path that already holds its value, such as `MaybePath`, `EitherPath` or `TryPath`, that type holds the result, and `.fold()` gives you full control over both tracks, with the failure function first:
 
 <!-- verify -->
 ```java
@@ -791,7 +793,7 @@ String message = eitherPath.run().fold(
 );
 ```
 
-For deferred effects (`IOPath`, `VTaskPath`), `.unsafeRun()` executes immediately and `.runSafe()` captures exceptions as `Try`:
+On a deferred Path, such as `IOPath` or `VTaskPath`, `.run()` returns the `IO` or `VTask` without running it. `.unsafeRun()` executes it, and `.runSafe()` captures exceptions as `Try`:
 
 <!-- verify -->
 ```java
@@ -810,7 +812,7 @@ Try<String> safe = ioPath.runSafe();    // execute, exceptions captured
 | `via(f)` | Chain to a new Path | Transfer to connecting service |
 | `recover(f)` | Switch from failure to success track | Emergency rescue |
 | `mapError(f)` | Transform the error, stay on failure track | Relabel the delay announcement |
-| `run()` | Exit the railway, extract the result | Arrive at destination |
+| `run()`, `unsafeRun()` | Exit the railway: `run()` unwraps the result, `unsafeRun()` runs a deferred Path | Arrive at destination |
 
 Continue to the [Migration Cookbook](migration_cookbook.md) for side-by-side
 translations from imperative Java to Effect Path. The capability hierarchy
@@ -1304,7 +1306,7 @@ You're reading files, calling APIs, writing to databases, effects that
 shouldn't happen until you're ready.
 
 **Reach for [`IOPath`](path_io.md)** to describe the effect without executing it. Nothing
-runs until you call `unsafeRun()`.
+runs until you call `unsafeRun()` or `runSafe()`.
 
 ### _"I need concurrent operations at scale"_
 
@@ -1413,7 +1415,7 @@ These types handle failures with different strategies:
 These types describe computations without executing them:
 
 - **[IOPath](path_io.md)** - Side effects, runs when you call `unsafeRun()`
-- **[VTaskPath](path_vtask.md)** - Virtual thread concurrency, runs when you call `run()`
+- **[VTaskPath](path_vtask.md)** - Virtual thread concurrency, runs when you call `unsafeRun()`
 - **[VResultPath](path_vresult.md)** - Async work with a typed domain error (`VTask<Either<E, A>>`)
 - **[VStreamPath](path_vstream.md)** - Lazy pull-based streaming of effectful elements
 - **[TrampolinePath](path_trampoline.md)** - Stack-safe recursion
@@ -3734,11 +3736,19 @@ userPath.map(user -> {
     return user;
 });
 
-// Right: use peek for side effects
-userPath.peek(user -> database.save(user));
+// Right for observing only, such as a log line: peek
+userPath.peek(user -> log.info("Loaded {}", user.name()));
+
+// Right for a write: a step whose failure stays on the railway
+EitherPath<AppError, User> saved =
+    userPath.via(user -> Path.tryOf(() -> {
+            database.save(user);
+            return user;
+        })
+        .toEitherPath(e -> new AppError(e.toString())));
 
 // Or, in a chain that is an IOPath, make the save a deferred step
-IOPath<User> saved =
+IOPath<User> savedLater =
     Path.io(() -> userService.get(id))
         .via(user -> Path.io(() -> {
             database.save(user);
@@ -3746,28 +3756,48 @@ IOPath<User> saved =
         }));
 ```
 
-A step must return the same kind of Path as the chain it extends. On `userPath`, an `EitherPath`, a
-step that returns an `IOPath` compiles, then throws when the chain reaches it with a `Right`. A
-`Left` skips the step, so a test of the failure path alone never sees the mistake. See
-[A step that returns the wrong kind of Path](compiler_errors.md#2-a-step-that-returns-the-wrong-kind-of-path).
+`peek` is for watching a value go by. On an `EitherPath`, an exception thrown inside it escapes the
+chain rather than landing on the failure track. A write can fail, so it belongs in a step of its own.
+
+A step must return the same kind of Path as the chain it extends, so on `userPath`, an `EitherPath`,
+a step that returns an `IOPath` does not compile. javac reports a `Chainable` mismatch, which
+[A step that returns the wrong kind of Path](compiler_errors.md#2-a-step-that-returns-the-wrong-kind-of-path)
+explains. That is why the write in the example catches its exception with `Path.tryOf`, then
+converts with `toEitherPath`.
 
 ### Mistake 3: _Forgetting to Run_
 
 <!-- verify -->
 ```java
-// Bug: nothing happens
-void processUser(String id) {
-    Path.maybe(lookupUser(id))
-        .map(this::process);  // Result discarded!
+// Bug: nothing happens. An IOPath describes the save; nothing runs it
+void saveUser(User user) {
+    Path.io(() -> {
+        database.save(user);
+        return user;
+    });
 }
 
-// Fixed: extract the result
-Maybe<User> processUserAndKeepIt(String id) {
-    return Path.maybe(lookupUser(id))
-        .map(this::process)
-        .run();
+// Fixed: return it, and run it once at the edge of the program
+IOPath<User> saveUserLater(User user) {
+    return Path.io(() -> {
+        database.save(user);
+        return user;
+    });
+}
+
+User signUp(User user) {
+    return saveUserLater(user).unsafeRun();  // the edge: the one place it runs
 }
 ```
+
+A Spring controller can return the `IOPath` itself, and the
+[Spring Boot starter](../spring/spring_boot_integration.md) runs it.
+
+Only a deferred Path, such as `IOPath` or `VTaskPath`, waits to be run. A `MaybePath`, `EitherPath`
+or `TryPath` runs each step as you chain it, so dropping one loses only its result. With the build
+plugin, the [HKJ checker](../tooling/compile_checks.md) stops the build on a deferred Path built and
+dropped as a bare statement:
+`This IOPath is built but never used: it describes work that has not run.`
 
 ### Mistake 4: _Converting Back and Forth_
 
