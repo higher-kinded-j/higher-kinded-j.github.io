@@ -362,8 +362,8 @@
 <li>The <strong>timeout</strong> cancels the entire operation, including all retries and wait times, when its time runs out</li>
 <li>The <strong>bulkhead</strong> prevents too many concurrent operations from even starting</li>
 <li><strong>Retry</strong> re-attempts the inner operation, each attempt independently</li>
-<li>The <strong>circuit breaker</strong> evaluates each attempt, and the first <code>CircuitOpenException</code> stops the retry. <code>ResilienceBuilder</code>, <code>Resilience.withCircuitBreakerAndRetry</code> and <code>Resilience.protect</code> decline it whatever the retry policy says. The caller gets it at once, not a <code>RetryExhaustedException</code> after more waits.</li>
-<li><strong>A <code>Retry</code> you wrap round a breaker yourself decides for itself.</strong> It excludes the rejection with <code>.retryIf(ex -&gt; !(ex instanceof CircuitOpenException))</code>, or waits it out with <code>.delayFrom(RetryAfterHint::read)</code>, as <a href="circuit_breaker.html#combining-with-retry">Circuit Breaker</a> shows</li>
+<li>The <strong>circuit breaker</strong> evaluates each attempt, and the first <code>CircuitOpenException</code> stops the retry. Every retry declines it, the builder's, a fluent <code>withRetry</code>'s and one you build with <code>Retry</code> alike, and the caller gets it at once, not a <code>RetryExhaustedException</code> after more waits.</li>
+<li><strong>A policy that reads the rejection's wait retries it instead</strong>, when its predicate selects the rejection. Give it <code>.delayFrom(RetryAfterHint::read)</code>, and each retry waits as long as the rejection says, capped at <code>maxDelay</code>; a <code>retryOn</code> that names other failures stops at the circuit all the same, as <a href="circuit_breaker.html#combining-with-retry">Circuit Breaker</a> shows</li>
 </ul>
 <h2 id="using-resiliencebuilder"><a class="header" href="#using-resiliencebuilder">Using ResilienceBuilder</a></h2>
 <!-- verify -->
@@ -489,7 +489,7 @@ EitherPath&lt;OrderError, Shipment&gt; workflow =
         .via(payment -&gt; createShipment(payment));
 </code></pre>
 <div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJvcmRlcl0oI3RoZS1jb3JyZWN0LW9yZGVyIl0=" data-since="v0.6.0"></div>
-<p>The layering inside the inventory step follows <a href="#the-correct-order">the correct order</a>: the breaker is inside the retry, so each attempt is individually recorded, and the <code>transientError</code> predicate refuses to retry an open-circuit rejection (the typed analogue of excluding <code>CircuitOpenException</code> from a retry predicate).</p>
+<p>The layering inside the inventory step follows <a href="#the-correct-order">the correct order</a>: the breaker is inside the retry, so each attempt is individually recorded, and the <code>transientError</code> predicate refuses to retry an open-circuit rejection.</p>
 <div id="admonition-a-timeout-is-not-a-rollback" class="admonition admonish-warning" role="note" aria-labelledby="admonition-a-timeout-is-not-a-rollback-title">
 <div class="admonition-title">
 <div id="admonition-a-timeout-is-not-a-rollback-title">
@@ -508,7 +508,7 @@ EitherPath&lt;OrderError, Shipment&gt; workflow =
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <h3 id="breaker-outside-the-retry"><a class="header" href="#breaker-outside-the-retry">The Breaker Outside the Retry</a></h3>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Chaining the breaker straight after the retry, as in <code>.withRetry(retryOn, policy).withCircuitBreaker(breaker, onOpen)</code>, is the one deviation from <a href="#the-correct-order">the correct order</a>, and it has a price. What it buys: an open circuit is never retried against, and no predicate has to say so. What it costs:</p>
+<p>Chaining the breaker straight after the retry, as in <code>.withRetry(retryOn, policy).withCircuitBreaker(breaker, onOpen)</code>, is the one deviation from <a href="#the-correct-order">the correct order</a>, and it has a price. What it buys: when the breaker's <code>onOpen</code> gives a <code>Left</code> that the retry's <code>retryOn</code> selects, the retry never sees it, so the predicate need not exclude it. What it costs:</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <ul>
 <li><strong>The breaker sees a whole retry loop as one call.</strong> Three failed attempts count as one failure at most, so the circuit opens later than its <code>failureThreshold</code> says.</li>
@@ -520,27 +520,27 @@ EitherPath&lt;OrderError, Shipment&gt; workflow =
 <h2 id="stream-integration"><a class="header" href="#stream-integration">Stream Integration</a></h2>
 <p>Resilience patterns compose with <code>VStream</code> through per-element VTask composition:</p>
 <!-- verify -->
-<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJQZXIiLCAiZWxlbWVudCIsICJhIiwgInJvdW5kIiwgImEiLCAic2VydmljZUJyZWFrZXIucHJvdGVjdChWVGFzay5vZiIsICJyZXRyeVBvbGljeS5yZXRyeU9uKElPRXhjZXB0aW9uLmNsYXNzIl0=" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJQZXIiLCAiZWxlbWVudCIsICJhIiwgInJvdW5kIiwgImEiLCAic2VydmljZUJyZWFrZXIucHJvdGVjdChWVGFzay5vZiJd" data-since="v0.6.0"></div>
 <pre><code class="language-java">// Per element: a retry round a circuit breaker
 List&lt;UserProfile&gt; profiles = Path.vstreamFromList(userIds)
     .parEvalMap(4, id -&gt;
         Retry.retryTask(
             serviceBreaker.protect(VTask.of(() -&gt; profileService.fetch(id))),
-            retryPolicy.retryOn(IOException.class)))
+            retryPolicy))
     .recover(ex -&gt; UserProfile.unknown())
     .toList()
     .unsafeRun();
 </code></pre>
 <p>The <code>Resilience</code> utility provides convenience functions for this pattern:</p>
 <!-- verify -->
-<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJSZXNpbGllbmNlLndpdGhSZXRyeVBlckVsZW1lbnQiLCAicmV0cnlQb2xpY3kucmV0cnlPbihJT0V4Y2VwdGlvbi5jbGFzcyJd" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJSZXNpbGllbmNlLndpdGhSZXRyeVBlckVsZW1lbnQiLCAic2VydmljZUJyZWFrZXIiXQ==" data-since="v0.6.0"></div>
 <pre><code class="language-java">// Equivalent, using helper functions
 Function&lt;String, VTask&lt;UserProfile&gt;&gt; resilientFetch =
     Resilience.withRetryPerElement(
         Resilience.withCircuitBreakerPerElement(
             id -&gt; VTask.of(() -&gt; profileService.fetch(id)),
             serviceBreaker),
-        retryPolicy.retryOn(IOException.class));
+        retryPolicy);
 
 List&lt;UserProfile&gt; profiles = Path.vstreamFromList(userIds)
     .parEvalMap(4, resilientFetch)
@@ -559,10 +559,10 @@ List&lt;UserProfile&gt; profiles = Path.vstreamFromList(userIds)
 </tbody></table>
 </div>
 <h2 id="complete-example"><a class="header" href="#complete-example">Complete Example</a></h2>
-<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJBIiwgImlzIiwgInJldHJpZWQiLCAiaGVyZSIsICJvbmx5IiwgImJlY2F1c2UiLCAidGhlIiwgImdhdGV3YXkiLCAidGFrZXMiLCAiYW4iLCAiaWRlbXBvdGVuY3kiLCAia2V5IiwgIml0IiwgImNoYXJnZXMiLCAiYSIsICJrZXkiLCAib25jZSIsICJhbmQiLCAiYW5zd2VycyIsICJhIiwgInJlcGVhdGVkIiwgImtleSIsICJ3aXRoIiwgInRoZSIsICJmaXJzdCIsICJjaGFyZ2UncyIsICJNYWtlIiwgInRoZSIsICJrZXkiLCAib25jZSIsICJwZXIiLCAiY2hhcmdlIiwgImJlZm9yZSIsICJ0aGUiLCAiZmlyc3QiLCAiYXR0ZW1wdCIsICJzbyIsICJ0aGF0IiwgImV2ZXJ5IiwgInJldHJ5IiwgInJlcGVhdHMiLCAiaXQiLCAiYSIsICJrZXkiLCAibWFkZSIsICJpbnNpZGUiLCAidGhlIiwgInRhc2siLCAid291bGQiLCAiYmUiLCAibmV3IiwgIm9uIiwgImVhY2giLCAiYXR0ZW1wdCIsICJhbmQiLCAicHJvdGVjdCIsICJub3RoaW5nIiwgIldpdGhvdXQiLCAic3VjaCIsICJhIiwgImtleSIsICJsZWF2ZSIsICJ3aXRoUmV0cnkiLCAib3V0IiwgImFzIiwgIkNob29zaW5nIiwgIlBlciIsICJTdGVwXSgjY2hvb3NpbmctcGVyLXN0ZXAtbm90LXBlci13b3JrZmxvdyIsICJzYXlzIl0=" data-since="v0.6.0"></div>
-<p>A payment is retried here only because the gateway takes an idempotency key: it charges a key once, and answers a repeated key with the first charge's result. Make the key once per charge, before the first attempt, so that every retry repeats it; a key made inside the task would be new on each attempt and protect nothing. Without such a key, leave <code>withRetry</code> out, as <a href="#choosing-per-step-not-per-workflow">Choosing Per Step</a> says.</p>
+<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJBIiwgImlzIiwgInJldHJpZWQiLCAiaGVyZSIsICJvbmx5IiwgImJlY2F1c2UiLCAidGhlIiwgImdhdGV3YXkiLCAidGFrZXMiLCAiYW4iLCAiaWRlbXBvdGVuY3kiLCAia2V5IiwgIml0IiwgImNoYXJnZXMiLCAiYSIsICJrZXkiLCAib25jZSIsICJhbmQiLCAiYW5zd2VycyIsICJhIiwgInJlcGVhdGVkIiwgImtleSIsICJ3aXRoIiwgInRoZSIsICJmaXJzdCIsICJjaGFyZ2UncyIsICJyZXN1bHQiLCAiTWFrZSIsICJ0aGUiLCAia2V5IiwgIm9uY2UiLCAicGVyIiwgImNoYXJnZSIsICJiZWZvcmUiLCAidGhlIiwgImZpcnN0IiwgImF0dGVtcHQiLCAic28iLCAidGhhdCIsICJldmVyeSIsICJyZXRyeSIsICJyZXBlYXRzIiwgIml0IiwgImEiLCAia2V5IiwgIm1hZGUiLCAiaW5zaWRlIiwgInRoZSIsICJ0YXNrIiwgIndvdWxkIiwgImJlIiwgIm5ldyIsICJvbiIsICJlYWNoIiwgImF0dGVtcHQiLCAiYW5kIiwgInByb3RlY3QiLCAibm90aGluZyIsICJXaXRob3V0IiwgInN1Y2giLCAiYSIsICJrZXkiLCAibGVhdmUiLCAid2l0aFJldHJ5IiwgIm91dCIsICJhcyIsICJDaG9vc2luZyIsICJQZXIiLCAiU3RlcF0oI2Nob29zaW5nLXBlci1zdGVwLW5vdC1wZXItd29ya2Zsb3ciLCAic2F5cyIsICJUaGUiLCAiZmFsbGJhY2siLCAidGVsbHMiLCAidHdvIiwgImVuZGluZ3MiLCAiYXBhcnQiLCAiQSIsICJ0dXJuZWQiLCAiYXdheSIsICJiZWZvcmUiLCAiYW55IiwgImF0dGVtcHQiLCAic3RhcnRlZCIsICJjaGFyZ2VkIiwgIm5vdGhpbmciLCAiYW5kIiwgImNhbiIsICJiZSIsICJ0cmllZCIsICJsYXRlciIsICJPbmNlIiwgImFuIiwgImF0dGVtcHQiLCAiaGFzIiwgInN0YXJ0ZWQiLCAiYW55IiwgImZhaWx1cmUiLCAiZXZlbiIsICJhbiIsICJvcGVuIiwgImNpcmN1aXQiLCAib24iLCAiYSIsICJsYXRlciIsICJhdHRlbXB0IiwgImxlYXZlcyIsICJ0aGUiLCAiY2hhcmdlIiwgInVua25vd24iLCAidW50aWwiLCAidGhlIiwgInByb3ZpZGVyIiwgImFuc3dlcnMiLCAiZm9yIiwgInRoZSIsICJrZXkiXQ==" data-since="v0.6.0"></div>
+<p>A payment is retried here only because the gateway takes an idempotency key: it charges a key once, and answers a repeated key with the first charge's result. Make the key once per charge, before the first attempt, so that every retry repeats it; a key made inside the task would be new on each attempt and protect nothing. Without such a key, leave <code>withRetry</code> out, as <a href="#choosing-per-step-not-per-workflow">Choosing Per Step</a> says. The fallback tells two endings apart. A call turned away before any attempt started charged nothing, and can be tried later. Once an attempt has started, any failure, even an open circuit on a later attempt, leaves the charge unknown until the provider answers for the key.</p>
 <!-- verify -->
-<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJqYXZhIiwgIi8vIiwgIlNoYXJlZCIsICJpbmZyYXN0cnVjdHVyZSIsICJDaXJjdWl0QnJlYWtlciIsICJwYXltZW50QnJlYWtlciIsICI9IiwgIkNpcmN1aXRCcmVha2VyLmNyZWF0ZSIsICJDaXJjdWl0QnJlYWtlckNvbmZpZy5idWlsZGVyIiwgImZhaWx1cmVUaHJlc2hvbGQoMyIsICJvcGVuRHVyYXRpb24oRHVyYXRpb24ub2ZTZWNvbmRzKDYwIiwgInJlY29yZEZhaWx1cmUoZXgiLCAiZXgiLCAiaW5zdGFuY2VvZiIsICJJT0V4Y2VwdGlvbiIsICJ8fCIsICJleCIsICJpbnN0YW5jZW9mIiwgIlRpbWVvdXRFeGNlcHRpb24iLCAiYnVpbGQiLCAiQnVsa2hlYWQiLCAicGF5bWVudEJ1bGtoZWFkIiwgIj0iLCAiQnVsa2hlYWQud2l0aE1heENvbmN1cnJlbnQoNSIsICJSZXRyeVBvbGljeSIsICJwYXltZW50UmV0cnkiLCAiPSIsICJSZXRyeVBvbGljeS5leHBvbmVudGlhbEJhY2tvZmZXaXRoSml0dGVyIiwgIjMiLCAiRHVyYXRpb24ub2ZNaWxsaXMoNTAwIiwgInJldHJ5T24oSU9FeGNlcHRpb24uY2xhc3MiLCAid2l0aE1heERlbGF5KER1cmF0aW9uLm9mU2Vjb25kcyg1IiwgIm9uUmV0cnkoZSIsICJtZXRyaWNzLnJlY29yZFBheW1lbnRSZXRyeShlIiwgIi8vIiwgIkJ1aWxkIiwgInJlc2lsaWVudCIsICJwYXltZW50IiwgImNhbGwiLCAib25lIiwgImtleSIsICJwZXIiLCAiY2hhcmdlIiwgInNvIiwgImNhbm5vdCIsICJjaGFyZ2UiLCAidHdpY2UiLCAiU3RyaW5nIiwgImlkZW1wb3RlbmN5S2V5IiwgIj0iLCAiVVVJRC5yYW5kb21VVUlEKCkudG9TdHJpbmciLCAiVlRhc2s8UGF5bWVudFJlc3VsdCIsICJjaGFyZ2VQYXltZW50IiwgIj0iLCAiUmVzaWxpZW5jZS48UGF5bWVudFJlc3VsdD5idWlsZGVyIiwgIlZUYXNrLm9mIiwgInBheW1lbnRHYXRld2F5LmNoYXJnZShvcmRlciIsICJpZGVtcG90ZW5jeUtleSIsICJ3aXRoQ2lyY3VpdEJyZWFrZXIocGF5bWVudEJyZWFrZXIiLCAid2l0aFJldHJ5KHBheW1lbnRSZXRyeSIsICJ3aXRoQnVsa2hlYWQocGF5bWVudEJ1bGtoZWFkIiwgIndpdGhUaW1lb3V0KER1cmF0aW9uLm9mU2Vjb25kcygxNSIsICJ3aXRoRmFsbGJhY2soZXgiLCAiaWYiLCAiZXgiLCAiaW5zdGFuY2VvZiIsICJDaXJjdWl0T3BlbkV4Y2VwdGlvbiIsICJyZXR1cm4iLCAiUGF5bWVudFJlc3VsdC5kZWZlcnJlZChcIlBheW1lbnQiLCAic2VydmljZSIsICJ0ZW1wb3JhcmlseSIsICJ1bmF2YWlsYWJsZSIsICJpZiIsICJleCIsICJpbnN0YW5jZW9mIiwgIlRpbWVvdXRFeGNlcHRpb24iLCAicmV0dXJuIiwgIlBheW1lbnRSZXN1bHQudW5rbm93bihcIkNoYXJnZSIsICJvdXRjb21lIiwgInVua25vd24iLCAicmVjb25jaWxlIiwgInJldHVybiIsICJQYXltZW50UmVzdWx0LmZhaWxlZChleC5nZXRNZXNzYWdlIiwgImJ1aWxkIiwgIi8vIiwgIkV4ZWN1dGUiLCAiUGF5bWVudFJlc3VsdCIsICJyZXN1bHQiLCAiPSIsICJjaGFyZ2VQYXltZW50LnJ1biJd" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJqYXZhIiwgIi8vIiwgIlNoYXJlZCIsICJpbmZyYXN0cnVjdHVyZSIsICJDaXJjdWl0QnJlYWtlciIsICJwYXltZW50QnJlYWtlciIsICI9IiwgIkNpcmN1aXRCcmVha2VyLmNyZWF0ZSIsICJDaXJjdWl0QnJlYWtlckNvbmZpZy5idWlsZGVyIiwgImZhaWx1cmVUaHJlc2hvbGQoMyIsICJvcGVuRHVyYXRpb24oRHVyYXRpb24ub2ZTZWNvbmRzKDYwIiwgInJlY29yZEZhaWx1cmUoZXgiLCAiZXgiLCAiaW5zdGFuY2VvZiIsICJJT0V4Y2VwdGlvbiIsICJ8fCIsICJleCIsICJpbnN0YW5jZW9mIiwgIlRpbWVvdXRFeGNlcHRpb24iLCAiYnVpbGQiLCAiQnVsa2hlYWQiLCAicGF5bWVudEJ1bGtoZWFkIiwgIj0iLCAiQnVsa2hlYWQud2l0aE1heENvbmN1cnJlbnQoNSIsICJSZXRyeVBvbGljeSIsICJwYXltZW50UmV0cnkiLCAiPSIsICJSZXRyeVBvbGljeS5leHBvbmVudGlhbEJhY2tvZmZXaXRoSml0dGVyIiwgIjMiLCAiRHVyYXRpb24ub2ZNaWxsaXMoNTAwIiwgInJldHJ5T24oSU9FeGNlcHRpb24uY2xhc3MiLCAid2l0aE1heERlbGF5KER1cmF0aW9uLm9mU2Vjb25kcyg1IiwgIm9uUmV0cnkoZSIsICJtZXRyaWNzLnJlY29yZFBheW1lbnRSZXRyeShlIiwgIi8vIiwgIkJ1aWxkIiwgInJlc2lsaWVudCIsICJwYXltZW50IiwgImNhbGwiLCAib25lIiwgImtleSIsICJwZXIiLCAiY2hhcmdlIiwgInNvIiwgImEiLCAicmV0cnkiLCAiY2Fubm90IiwgImNoYXJnZSIsICJ0d2ljZSIsICJTdHJpbmciLCAiaWRlbXBvdGVuY3lLZXkiLCAiPSIsICJVVUlELnJhbmRvbVVVSUQoKS50b1N0cmluZyIsICIvLyIsICJTZXQiLCAid2hlbiIsICJhbiIsICJhdHRlbXB0IiwgInN0YXJ0cyIsICJmcm9tIiwgInRoZW4iLCAib24iLCAiQXRvbWljQm9vbGVhbiIsICJzZW50IiwgIj0iLCAibmV3IiwgIkF0b21pY0Jvb2xlYW4iLCAiVlRhc2s8UGF5bWVudFJlc3VsdCIsICJjaGFyZ2VQYXltZW50IiwgIj0iLCAiUmVzaWxpZW5jZS48UGF5bWVudFJlc3VsdD5idWlsZGVyIiwgIlZUYXNrLm9mIiwgInNlbnQuc2V0KHRydWUiLCAicmV0dXJuIiwgInBheW1lbnRHYXRld2F5LmNoYXJnZShvcmRlciIsICJpZGVtcG90ZW5jeUtleSIsICJ3aXRoQ2lyY3VpdEJyZWFrZXIocGF5bWVudEJyZWFrZXIiLCAid2l0aFJldHJ5KHBheW1lbnRSZXRyeSIsICJ3aXRoQnVsa2hlYWQocGF5bWVudEJ1bGtoZWFkIiwgIndpdGhUaW1lb3V0KER1cmF0aW9uLm9mU2Vjb25kcygxNSIsICJ3aXRoRmFsbGJhY2soZXgiLCAic2VudC5nZXQiLCAiLy8iLCAiV2hhdGV2ZXIiLCAiZW5kZWQiLCAidGhlIiwgImNhbGwiLCAibG9zdCIsICJyZXNwb25zZSIsICJhIiwgInNwZW50IiwgInJldHJ5IiwgImEiLCAiY2lyY3VpdCIsICJ0aGF0IiwgIm9wZW5lZCIsICIvLyIsICJiZXR3ZWVuIiwgImF0dGVtcHRzIiwgIm9yIiwgInRoZSIsICJhbiIsICJhdHRlbXB0IiwgIm1heSIsICJoYXZlIiwgImNoYXJnZWQiLCAiUGF5bWVudFJlc3VsdC51bmtub3duKFwiUmVjb25jaWxlIiwgImNoYXJnZSIsICIrIiwgImlkZW1wb3RlbmN5S2V5IiwgIisiLCAid2l0aCIsICJwcm92aWRlciIsICIvLyIsICJUdXJuZWQiLCAiYXdheSIsICJiZWZvcmUiLCAiYW55IiwgImF0dGVtcHQiLCAiYnkiLCAidGhlIiwgImNpcmN1aXQiLCAidGhlIiwgImJ1bGtoZWFkIiwgIm5vdGhpbmciLCAid2FzIiwgImNoYXJnZWQiLCAiUGF5bWVudFJlc3VsdC5kZWZlcnJlZChcIlBheW1lbnQiLCAic2VydmljZSIsICJ0ZW1wb3JhcmlseSIsICJ1bmF2YWlsYWJsZSIsICJidWlsZCIsICIvLyIsICJFeGVjdXRlIiwgIlBheW1lbnRSZXN1bHQiLCAicmVzdWx0IiwgIj0iLCAiY2hhcmdlUGF5bWVudC5ydW4iXQ==" data-since="v0.6.0"></div>
 <pre><code class="language-java">// Shared infrastructure
 CircuitBreaker paymentBreaker = CircuitBreaker.create(
     CircuitBreakerConfig.builder()
@@ -582,22 +582,24 @@ RetryPolicy paymentRetry = RetryPolicy.exponentialBackoffWithJitter(
 
 // Build resilient payment call: one key per charge, so a retry cannot charge twice
 String idempotencyKey = UUID.randomUUID().toString();
+// Set when an attempt starts: from then on the charge may have reached the provider
+AtomicBoolean sent = new AtomicBoolean();
 
 VTask&lt;PaymentResult&gt; chargePayment = Resilience.&lt;PaymentResult&gt;builder(
-        VTask.of(() -&gt; paymentGateway.charge(order, idempotencyKey)))
+        VTask.of(() -&gt; {
+            sent.set(true);
+            return paymentGateway.charge(order, idempotencyKey);
+        }))
     .withCircuitBreaker(paymentBreaker)
     .withRetry(paymentRetry)
     .withBulkhead(paymentBulkhead)
     .withTimeout(Duration.ofSeconds(15))
-    .withFallback(ex -&gt; {
-        if (ex instanceof CircuitOpenException) {
-            return PaymentResult.deferred("Payment service temporarily unavailable");
-        }
-        if (ex instanceof TimeoutException) {
-            return PaymentResult.unknown("Charge outcome unknown: reconcile with the provider");
-        }
-        return PaymentResult.failed(ex.getMessage());
-    })
+    .withFallback(ex -&gt; sent.get()
+        // Whatever ended the call, a lost response, a spent retry, a circuit that opened
+        // between attempts or the timeout, an attempt may have charged
+        ? PaymentResult.unknown("Reconcile charge " + idempotencyKey + " with the provider")
+        // Turned away before any attempt, by the circuit or the bulkhead: nothing was charged
+        : PaymentResult.deferred("Payment service temporarily unavailable"))
     .build();
 
 // Execute
