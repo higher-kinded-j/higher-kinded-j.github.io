@@ -127,7 +127,7 @@ step shows `orElse` and `isNothing` working:
 </dl>
 ```
 
-Reading an `Either`, a `Validated` or a `Try` in a template is not supported yet.
+Reading an `Either` or a `Validated` in a template is not supported yet.
 
 ~~~admonish warning title="Test the bound value with != null"
 Thymeleaf runs `th:if` before `th:with` on the same element. So
@@ -136,6 +136,37 @@ renders nothing even when there is a previous step. Bind on an enclosing `th:blo
 does. Test the value with `!= null`, not a bare `th:if="${prev}"`, which takes `0`, `false` or
 `"off"` for no value.
 ~~~
+
+## Read a `Try` with `#try` {#read-a-try}
+
+A template that receives a `Try` and calls `get()` on it throws in the middle of rendering when the
+`Try` is a `Failure`. The `#try` expression object reads it without that risk:
+
+| Expression | Answers |
+|---|---|
+| `#try.isSuccess(t)` | `true` when `t` is a `Success` |
+| `#try.isFailure(t)` | `true` when `t` is a `Failure` |
+| `#try.value(t)` | The `Success`'s value as a `Maybe`, empty for a `Failure` |
+| `#try.message(t)` | The `Failure`'s message as a `Maybe`, empty for a `Success`, or for a failure whose exception has no message |
+
+`value` and `message` answer a `Maybe`, so a template reads them with `#maybe`, as in
+`${#maybe.orElse(#try.message(result), 'Something went wrong')}`. `#try` answers the failure's
+message and not the exception, since Thymeleaf 3.1 does not let a template read a member of a JDK
+class. A page that needs more should have the controller turn the failure into a domain error first.
+The tour's fourth step shows `#try` working:
+
+```html
+<dl th:fragment="try">
+  <dt><code>#maybe.orElse(#try.value(samples.noteCount), 0)</code></dt>
+  <dd th:text="${#maybe.orElse(#try.value(samples.noteCount), 0)}">7</dd>
+  <dt><code>#maybe.orElse(#try.message(samples.unreadNotes), 'no message')</code></dt>
+  <dd th:text="${#maybe.orElse(#try.message(samples.unreadNotes), 'no message')}">the notes are not loaded</dd>
+  <dt><code>#try.isFailure(samples.unreadNotes)</code></dt>
+  <dd th:text="${#try.isFailure(samples.unreadNotes)}">true</dd>
+</dl>
+```
+
+As with `#maybe`, a `null` in place of the `Try` fails the template, naming the method.
 
 ## Return an `Either`, and let htmx swap it {#either-and-htmx}
 
@@ -290,6 +321,7 @@ swap in, a `Left` included. The rest of the page is for when you need it.
 - [Bean Validation and Views](bean_validation_and_views.md): how the starter renders a page controller's `Either`, and how a `Left` names its view
 - [Error Status Mapping](spring_boot_integration.md#error-status-mapping): every rule that gives a `Left` its status
 - [Maybe](../monads/maybe_monad.md): the type `#maybe` reads
+- [Try](../monads/try_monad.md): the type `#try` reads
 ~~~
 
 ---
