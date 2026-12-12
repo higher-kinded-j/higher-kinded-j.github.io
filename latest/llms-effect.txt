@@ -2811,7 +2811,7 @@ VTaskPath<Data> guarded = Path.vtask(() -> fetchData())
 
 The breaker counts each attempt. The retry repeats only an `IOException`, so it stops at the first attempt the open circuit turns away. Every retry stops there unless its policy retries the rejection and waits with `delayFrom(RetryAfterHint::read)`. The timeout bounds the whole of it, waits included.
 
-When the time runs out, the computation is interrupted, and the `TimeoutException` arrives once it has stopped, so the computation is not left running. A computation that ignores interruption holds the failure back until it finishes, as in a [`Scope` with a `timeout`](../monads/vtask_scope.md#timing-a-scope-out). So does one blocked where an interrupt cannot reach it, such as in `CompletableFuture.join()`, `Lock.lock()` or a `synchronized` block. Never wait on a timeout while holding a lock the computation needs: it cannot finish, and the timeout waits for it.
+The computation runs on the caller's own thread, so it sees the caller's `ScopedValue` bindings and `ThreadLocal`s, such as the [request context](context_request.md) or a logging context. A shared timer interrupts it when the time runs out, and the `TimeoutException` arrives once it has stopped, so the computation is not left running. A computation that ignores interruption holds the failure back until it finishes, as in a [`Scope` with a `timeout`](../monads/vtask_scope.md#timing-a-scope-out). So does one blocked where an interrupt cannot reach it, such as in `CompletableFuture.join()`, `Lock.lock()` or a `synchronized` block. On a platform thread, such as a servlet container's worker without virtual threads, a blocking socket read is one of these, as a JDBC driver or `HttpURLConnection` makes: only a virtual thread's interrupt stops one. Run the caller on a virtual thread, give the client a read timeout, or detach the call, as the next example does.
 
 To fail when the time runs out instead, put `detachOnCancel()` before the timeout. The computation is still interrupted, but nothing waits for it to stop:
 
@@ -2824,9 +2824,9 @@ VTaskPath<Data> onTime = Path.vtask(() -> fetchData())
 
 Put it inside the timeout: `withTimeout(d).detachOnCancel()` changes nothing for that timeout. A [circuit breaker](../resilience/circuit_breaker.md) guarding a call that can hang works the same way: protect the detached call, and the breaker counts it when its `callTimeout` runs out.
 
-Detach only work whose leftovers are harmless, since it may still be running after the caller has moved on. A cancelled detached call no longer counts against a bulkhead's limit, and each retry after a timeout can leave one more behind.
+Detach only work whose leftovers are harmless, since it may still be running after the caller has moved on. A detached call runs on a thread of its own, so it sees neither the caller's `ScopedValue` bindings nor its plain `ThreadLocal`s: bind again inside it what it reads. A cancelled detached call no longer counts against a bulkhead's limit, and each retry after a timeout can leave one more behind.
 
-A `TimeoutException` thrown inside the computation is reported as the budget running out too, with that exception as its cause, where the budget's own has none. A cancellation reaches it too: when the thread waiting for the result is interrupted, so is the computation, and the timeout throws `InterruptedException` once it stops. The path's `unsafeRun()` reports it wrapped in `VTaskExecutionException`, and `runSafe()` holds the `InterruptedException` itself; each sets the interrupt status. To land the timeout as a typed `Left` instead of a failure, use [`VResultPath.withTimeout(duration, onTimeout)`](path_vresult.md#resilience). See [Resilience Patterns](../resilience/ch_intro.md) for the per-carrier availability table.
+A `TimeoutException` thrown inside the computation is reported as the budget running out too, with that exception as its cause, where the budget's own has none. An interrupt of the caller reaches the computation directly, since both run on one thread. Once the computation stops, the timeout throws `InterruptedException`, unless the computation swallowed the interrupt and left no sign of it, or the time ran out first. The path's `unsafeRun()` reports it wrapped in `VTaskExecutionException`, and `runSafe()` holds the `InterruptedException` itself; each sets the interrupt status. To land the timeout as a typed `Left` instead of a failure, use [`VResultPath.withTimeout(duration, onTimeout)`](path_vresult.md#resilience). See [Resilience Patterns](../resilience/ch_intro.md) for the per-carrier availability table.
 
 ---
 
@@ -14862,7 +14862,7 @@ An interrupt ends the retry early, whatever the policy's predicate. An attempt t
 
 ### When a timeout stops a retry {#timeout-during-back-off}
 
-When `withTimeout` stops a retry during back-off, the `TimeoutException` keeps the last attempt's failure as suppressed. It drops the interrupted retry's report, including the attempt count and interruption message. A stopped wait for a bulkhead permit counts as part of the timeout's cancellation. In both cases, failures from cleanup, such as a failed rollback, are kept. The same rules apply when the caller interrupts a timed task.
+When `withTimeout` stops a retry during back-off, the `TimeoutException` keeps the last attempt's failure as suppressed. It drops the interrupted retry's report, including the attempt count and interruption message. A stopped wait for a bulkhead permit counts as part of the timeout's cancellation. In both cases, failures from cleanup, such as a failed rollback, are kept. When the caller interrupts a timed task instead, the timeout is not cancelling, so the retry's report is kept whole, as suppressed on the `InterruptedException`.
 
 ---
 
@@ -15035,7 +15035,7 @@ CircuitBreakerConfig config = CircuitBreakerConfig.builder()
 
 The `recordFailure` predicate is important: not every exception means the service is unhealthy. A `400 Bad Request` or a business validation error reflects a problem with the *request*, not the *service*. Only count failures that indicate the service itself is struggling. A cancelled call counts as neither a success nor a failure, whatever `recordFailure` says, and its `InterruptedException` passes through.
 
-A call slower than `callTimeout` counts once it has stopped. So a call that hangs where an interrupt cannot reach it would keep the circuit closed, or, running as a half-open probe, hold its place until it stops. With the default threshold of one, every other call is turned away meanwhile. Detach the call before protecting it, and the breaker counts it when the time runs out:
+A call slower than `callTimeout` counts once it has stopped. So a call that hangs where an interrupt cannot reach it would keep the circuit closed, or, running as a half-open probe, hold its place until it stops. With the default threshold of one, every other call is turned away meanwhile. A blocking socket read on a platform thread is such a call. Detach the call before protecting it, and the breaker counts it when the time runs out:
 
 <!-- verify -->
 ```java
@@ -15379,7 +15379,7 @@ Whether the inner guard needs a permit of its own depends on what lies between t
 | Between the guards | Inner guard's permit | Why |
 |---|---|---|
 | `map`, `withRetry` or `recover` | The call's | One thread runs the call |
-| `withTimeout`, or a circuit breaker's call timeout | The call's | The call does nothing else until the timed task stops, so one thread uses the permit at a time |
+| `withTimeout`, or a circuit breaker's call timeout | The call's | The timed task runs on the call's own thread |
 | A fork, as `Par`, `Scope`, `parEvalMap` and `runAsync` start | Its own | It runs beside the call, so it counts against `maxConcurrent` |
 | `detachOnCancel` | Its own | A cancelled call stops waiting, and the detached task runs on beside it |
 
