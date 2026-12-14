@@ -182,7 +182,7 @@ import org.higherkindedj.hkt.vtask.Par;
     // [open session-5, void session-5-label, close session-5]
 ```
 
-`and` gives a `Par.Tuple2`, a preview class, so code that calls `and` needs `--enable-preview`, whether or not it names `Par`, as the [VTask](vtask_monad.md#on-a-vtaskpath) page explains. `and(second, third)` holds three at once, as a `Par.Tuple3`. A `Resource` composed with `flatMap` or `and` reports a failed release as a `RuntimeException`, whose cause is the exception from the outermost release that threw.
+`and` gives a `Par.Tuple2`. `and(second, third)` holds three at once, as a `Par.Tuple3`. A `Resource` composed with `flatMap` or `and` reports a failed release as a `RuntimeException`, whose cause is the exception from the outermost release that threw.
 
 `map(f)` changes the value a resource gives, and its release still receives the value the acquire returned. `map` takes a plain `Function`, so a checked exception has to be handled inside `f`.
 

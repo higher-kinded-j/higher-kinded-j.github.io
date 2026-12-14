@@ -126,7 +126,7 @@ It falls out of one spec interface and one annotation, and the [mapping capstone
 
 ## Getting Started
 
-One line configures the dependencies, the annotation processors, `-parameters`, the preview flags and compile-time Path checking:
+One line configures the dependencies, the annotation processors, `-parameters` and compile-time Path checking:
 
 ```gradle
 // build.gradle.kts
@@ -135,7 +135,7 @@ plugins {
 }
 ```
 
-* **[Quickstart](quickstart.md)**: Gradle and Maven setup, including the Maven plugin and the required Java 25 preview flags, and your first Effect Paths in five minutes
+* **[Quickstart](quickstart.md)**: Gradle and Maven setup, including the Maven plugin, and your first Effect Paths in five minutes
 * **[Where to Start](where_to_start.md)**: one question, five answers, and the tool each one points at
 * **[Cheat Sheet](cheatsheet.md)**: a one-page operator reference
 
@@ -614,7 +614,7 @@ These sections document the underlying machinery. Most users can start with Effe
 
 ~~~admonish info title="What You'll Learn"
 - How to add Higher-Kinded-J to a Gradle or Maven project
-- Java 25 preview mode configuration (required)
+- Check your Java release: 25 or later, with no preview flag
 - Your first Effect Paths in under 5 minutes
 ~~~
 
@@ -622,19 +622,10 @@ These sections document the underlying machinery. Most users can start with Effe
 
 ## Prerequisites {#prerequisites}
 
-Higher-Kinded-J is built on **Java 25** today, and parts of it are compiled with **preview features**, so the build sets `--enable-preview`.
+Higher-Kinded-J needs **Java 25 or later**, and no preview feature. Its class files are compiled for Java 25, so a build on that release or any later one reads them, with no `--enable-preview`.
 
-Preview ties the build to that one release, which makes this a version to match rather than a floor:
-
-- `javac` accepts `--enable-preview` only for the release it is running on, so a later JDK cannot target 25 with preview enabled (`error: invalid source release 25 with --enable-preview`).
-- The classes compiled that way carry a preview marker: the structured concurrency behind `VTask`'s `Scope` and `Par`, and the virtual-thread stream's parallel operations. A JVM of any other version refuses to load them: `UnsupportedClassVersionError: Preview features are not enabled for org/higherkindedj/hkt/vstream/VStreamPar (class file version 69.65535)`.
-
-So build on Java 25 until the library itself moves to a later release.
-
-~~~admonish note title="Where the flag is actually needed"
-Most of the library needs no flag at all: code using `Either`, `Validated`, the mapper, the plain `VStream` operations or sequential optics compiles and runs on Java 25 without `--enable-preview`. The flag is needed for code that reaches the structured-concurrency classes: `VTask`'s `Scope` and `Par`, and the parallel stream operations in `VStreamPar`. Several everyday methods reach them, such as `VTaskPath.zipWith`, parallel `ForPath` steps and `TraversalPath.traverseWith`, as do the stream paths, throttles and bulkheads built on `VStreamPar`. Code needs the flag at compile time where it names one of these classes, and at run time wherever it reaches one.
-
-The build plugins add it everywhere rather than asking you to work out which of your code touches those paths. If you configure the flags by hand and see the `UnsupportedClassVersionError` above at run time, that is the one you have missed.
+~~~admonish note title="An opt-in for JDK 25"
+`VTask`'s `Par` and `Scope`, and the parallel stream operations, fork onto virtual threads through an engine of the library's own. On JDK 25 you can run them on the JDK's preview `StructuredTaskScope` instead. [Preview Features (Opt-In)](tooling/preview_engine.md) says what that gives and what it costs.
 ~~~
 
 ---
@@ -734,7 +725,7 @@ import module org.higherkindedj.core;
 This gives you access to `Path`, `MaybePath`, `EitherPath`, `ValidationPath`, `VTaskPath`, `FocusPath`, `AffinePath`, `TraversalPath`, and all other exported types from the core module.
 
 ~~~admonish note
-Module imports require `--enable-preview` on Java 23–24. On Java 25+, the feature is standard and no flag is needed for module imports themselves (though HKJ still requires `--enable-preview` for other features).
+Module imports are a standard feature from Java 25, the lowest release the library runs on, so they need no flag.
 ~~~
 
 ---
@@ -4199,7 +4190,7 @@ The `Par` utility provides combinators for running VTasks concurrently:
 │  │  (A, B)  │   │ (A,B)→R  │   │ [A]→[A]  │   │ first A  │    │
 │  └──────────┘   └──────────┘   └──────────┘   └──────────┘    │
 │                                                               │
-│  All use StructuredTaskScope for proper lifecycle management  │
+│  Each forks virtual threads that start and end together       │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -4236,7 +4227,7 @@ VTask<String> fastest = Par.race(List.of(
 ```
 
 ~~~admonish tip title="Structured Concurrency"
-Par combinators use Java's `StructuredTaskScope` internally. If any task
+Par combinators fork their tasks inside one scope. If any task
 fails, sibling tasks are cancelled automatically. This prevents resource
 leaks and ensures clean shutdown semantics.
 ~~~
@@ -9094,7 +9085,7 @@ MaybePath<String> result =
 
 ## VTaskPath: True Parallel Execution
 
-This is where `par()` really shines. For `VTaskPath`, it uses `Par.map2`/`Par.map3` under the hood, which spawns virtual threads via `StructuredTaskScope`. Independent computations genuinely execute concurrently, so the total time is the *maximum* of the individual times rather than the *sum*:
+This is where `par()` really shines. For `VTaskPath`, it uses `Par.map2`/`Par.map3` under the hood, which forks each onto a virtual thread. Independent computations genuinely execute concurrently, so the total time is the *maximum* of the individual times rather than the *sum*:
 
 <!-- verify -->
 ```java
@@ -12172,7 +12163,7 @@ public final class RequestContext {
 
 - **Flexibility**: Bind only the values you need; others remain unbound
 - **Granularity**: Different parts of your system can read different values
-- **Composition**: Easily add custom scoped values alongside standard ones
+- **Composition**: Easily add custom scoped values alongside standard ones. [Register a custom key](../monads/context_scoped.md#a-key-of-your-own), so forked tasks see it as they see these
 - **Compatibility**: Works naturally with `ScopedValue.where().where()` chaining
 ~~~
 
@@ -13534,7 +13525,7 @@ public class AuthenticatedHttpClient {
 
 ## Security Context in Concurrent Operations
 
-Security context propagates to forked virtual threads:
+Security context propagates to forked virtual threads, since `SecurityContext` registers its keys. [Register a key of your own](../monads/context_scoped.md#a-key-of-your-own) the same way:
 
 <!-- verify -->
 ```java
@@ -13907,7 +13898,7 @@ User user = fetchUser.runWithSync(productionConfig);
 
 ### Context: Implicit Thread-Scoped Propagation
 
-`Context<R, A>` reads from a `ScopedValue<R>`: Java's thread-scoped value container. The value is bound to a scope and automatically available to all code in that scope, including forked virtual threads.
+`Context<R, A>` reads from a `ScopedValue<R>`: Java's thread-scoped value container. The value is bound to a scope and automatically available to all code in that scope. Tasks forked by `Par` and `Scope` see it too, once you [register the key](../monads/context_scoped.md#a-key-of-your-own).
 
 <!-- verify -->
 ```java
@@ -13977,7 +13968,12 @@ ConfigContext<IOKind.Witness, RequestInfo, Result> process =
 
 <!-- verify -->
 ```java
-ScopedValue<RequestInfo> REQUEST = ScopedValue.newInstance();
+static final ScopedValue<RequestInfo> REQUEST = ScopedValue.newInstance();
+
+static {
+    // Register the key once, so the tasks a Scope forks see its binding
+    ContextPropagation.register(REQUEST);
+}
 
 VTask<Result> process = VTask.delay(() -> {
     return Scope.<PartialResult>allSucceed()
@@ -14031,7 +14027,7 @@ Result result = ScopedValue
 │ └─────┘   └─────┘                  └─────┘   └─────┘                │
 │                                                                     │
 │   Children don't inherit            Children inherit automatically  │
-│   Must pass explicitly              via ScopedValue binding         │
+│   Must pass explicitly              once KEY is registered          │
 │                                                                     │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -14096,8 +14092,7 @@ If **no** → Use `ConfigContext` (or plain parameter passing)
 | Aspect | ConfigContext | Context                                   |
 |--------|---------------|-------------------------------------------|
 | **Underlying mechanism** | `ReaderT` monad transformer | `ScopedValue` API                         |
-| **Java version required** | Any | Java 25 (preview)       |
-| **Thread inheritance** | No (must pass explicitly) | Yes (automatic)                           |
+| **Thread inheritance** | No (must pass explicitly) | Yes, for [registered keys](../monads/context_scoped.md#a-key-of-your-own) |
 | **Scope definition** | `runWithSync(value)` call | `ScopedValue.where().run()` block         |
 | **Multiple values** | Single `R` type (use record for multiple) | Multiple `ScopedValue`s, each independent |
 | **Type safety** | Compile-time via generics | Runtime via `ScopedValue.get()`           |
@@ -14266,6 +14261,11 @@ ConfigContext<IOKind.Witness, RequestInfo, Result> process =
 
 // After: Automatic propagation
 static final ScopedValue<RequestInfo> REQUEST_INFO = ScopedValue.newInstance();
+
+static {
+    // Register the key once, so the tasks a Scope forks see its binding
+    ContextPropagation.register(REQUEST_INFO);
+}
 
 VTask<Result> inherited = Scope.<Data>allSucceed()
     .fork(() -> {
@@ -19779,7 +19779,7 @@ Every hop is an ordinary generated method, so the compiler checks the whole path
 That path is an **optic**: a first-class, composable route from a whole structure to one or more of its parts. Lenses, prisms and traversals are the optics underneath, and the generated Focus paths are how you use them day to day. Sealed types (`@GeneratePrisms`), collections, and types you cannot modify (`@ImportOptics`, for Jackson, JOOQ and JDK types) get the same treatment. There is no reflection at runtime, and no hand-written composition unless you want it.
 
 ~~~admonish warning title="Before you start"
-Your project builds and runs on **Java 25**. Higher-Kinded-J is built on it today, and parts of the library use preview features, which tie the build to that one release. Most optics need no preview flag of their own, and [Prerequisites](../quickstart.md#prerequisites) lists the code that does. The [HKJ Gradle or Maven plugin](../tooling/gradle_plugin.md) wires in the annotation processor. With Lombok in the build as well, its processor goes ahead of `hkj-processor`, as [Build-time impact](production_readiness.md#build-time-impact) explains. The processor writes `OrderFocus` and its siblings when the project compiles, so until the first build an IDE shows them as missing.
+Your project builds and runs on **Java 25 or later**, with no preview feature, as [Prerequisites](../quickstart.md#prerequisites) says. The [HKJ Gradle or Maven plugin](../tooling/gradle_plugin.md) wires in the annotation processor. With Lombok in the build as well, its processor goes ahead of `hkj-processor`, as [Build-time impact](production_readiness.md#build-time-impact) explains. The processor writes `OrderFocus` and its siblings when the project compiles, so until the first build an IDE shows them as missing.
 ~~~
 
 ---
@@ -19902,7 +19902,7 @@ _Change a field three records deep in one line, then a list, a sealed type and a
 **The code on this page is [QuickstartBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/optics/quickstart/QuickstartBook.java) and its [QuickstartBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/optics/quickstart/QuickstartBookTest.java)**: the page includes them directly, so the build compiles and runs them.
 ~~~
 
-Your project needs Java 25 and the annotation processor `hkj-processor`, which the HKJ build plugin wires in; the [chapter introduction](ch_intro.md) sets both out.
+Your project needs Java 25 or later and the annotation processor `hkj-processor`, which the HKJ build plugin wires in; the [chapter introduction](ch_intro.md) sets both out.
 
 You do **not** need to understand higher-kinded types, profunctors, or `Applicative` to use any of the code on this page. The annotations generate plain Java classes you call with familiar method chains.
 
@@ -50091,9 +50091,8 @@ interface CustomerMapping extends MappingSpec<Customer, CustomerDto> {
 Outbound, `build` is a *total* function: it cannot fail. Inbound, `parse` returns a [`Validated`](../monads/validated_monad.md), typed `Validated<NonEmptyList<FieldError>, Domain>`. It is either `Valid`, holding your typed domain value, or `Invalid`, holding every defect at once in a [`NonEmptyList`](../monads/nonemptylist_monad.md) of [`FieldError`](../glossary/optics.md#fielderror) values. Nothing drifts, because the processor re-derives the mapping from the records on every compile and rejects what it cannot honour.
 
 ~~~admonish warning title="Before you start"
-Higher-Kinded-J is built on **Java 25** today, with preview features enabled, and preview ties
-that build to one JDK release. The [Quickstart](quickstart.md) has the one build line that
-sets that up, and ends at a working endpoint. Evaluating rather than building? [Mapper at a
+Higher-Kinded-J needs **Java 25 or later**, and no preview feature. The
+[Quickstart](quickstart.md) has the one build line that sets it up, and ends at a working endpoint. Evaluating rather than building? [Mapper at a
 Glance](at_a_glance.md) has the generated code, the costs and the decisions to know.
 ~~~
 
@@ -50248,15 +50247,11 @@ The spec, the endpoint and the test are included from the hkj-spring example app
 
 ## Before you start
 
-~~~admonish warning title="Java 25, with preview features enabled"
-Higher-Kinded-J is built on **Java 25** today, and parts of it use preview language features.
-Preview ties that to one release: `javac` accepts `--enable-preview` only for the JDK it is running
-on, and some of the library's own class files load on no other version. A later JDK therefore waits
-on the library moving to it.
+~~~admonish warning title="Java 25 or later"
+Higher-Kinded-J needs **Java 25 or later**, and no preview feature.
 
-Decide this first. On a team still on Java 21, or one whose platform is already moving past 25,
-that is a conversation rather than a dependency bump. The [Quickstart](../quickstart.md) has the
-details, and the Gradle plugin below sets the flags for you.
+Decide this first. On a team still on Java 21, that is a conversation rather than a dependency
+bump. The [Quickstart](../quickstart.md#prerequisites) has the details.
 ~~~
 
 ## 1. Add the plugin
@@ -55706,9 +55701,7 @@ plugins {
 ```
 
 The plugin wires `hkj-core`, the annotation processor and `-parameters`. The
-build runs on **Java 25** today, with preview features enabled: `javac` accepts `--enable-preview`
-only for the release it is running on, so a later JDK waits on the library moving to it rather than
-on a version bump. Hand-rolled Gradle and Maven builds are in
+build needs **Java 25 or later**, and no preview feature. Hand-rolled Gradle and Maven builds are in
 [Manual setup](../tooling/manual_setup.md), which also covers **Lombok** (list it before
 `hkj-processor`) and [types another processor generates](../tooling/manual_setup.md). For HTTP
 responses, add `hkj-spring-boot-starter`.
@@ -56688,7 +56681,7 @@ The Java level a build compiles at is set separately from the JDK that runs it, 
 
 Later levels still fall short of a sealed pair. At Java 16 a spec mapping a sealed pair from a jar is refused, with a sentence saying how javac read it, and a jar's spec for a nested sealed pair is passed over. From Java 17 to 20 a sealed pair's spec is refused, since its `Impl` dispatches with a pattern `switch`, which javac accepts from Java 21: `the Impl of a sealed pair dispatches over its subtypes with a pattern switch`. An `@GenerateErrorEnvelope` hierarchy is refused there too, as its companion's `editContext` dispatches the same way: `the companion of an error hierarchy dispatches over its variants with a pattern switch`.
 
-Compile at the release the library is built on, Java 25 today: javac's `--release 25`, or Maven's `maven.compiler.release` as [Manual Setup](../tooling/manual_setup.md#maven-manual-setup) sets it. A Maven build that sets neither a release nor a source compiles at Java 8, the default of maven-compiler-plugin 3.11 and later.
+Compile at Java 25 or later: javac's `--release 25`, or Maven's `maven.compiler.release` as [Manual Setup](../tooling/manual_setup.md#maven-manual-setup) sets it. A Maven build that sets neither a release nor a source compiles at Java 8, the default of maven-compiler-plugin 3.11 and later.
 
 ---
 
@@ -67044,7 +67037,7 @@ When two effects must stack and no Path covers them, [Path or Transformer?](../t
 ~~~
 
 ~~~admonish warning title="Before you start"
-Your project builds and runs on **Java 25**. Higher-Kinded-J is built on it today, and parts of the library use preview features, which tie the build to that one release. Most of this chapter needs no preview flag: `Maybe`, `Either`, `Validated` and the type classes compile and run without one. `VTask`'s `Scope` and `Par`, and the parallel `VStream` operations, need `--enable-preview`, as [Prerequisites](../quickstart.md#prerequisites) explains.
+Your project builds and runs on **Java 25 or later**. Nothing in this chapter needs a preview feature, as [Prerequisites](../quickstart.md#prerequisites) says.
 ~~~
 
 ---
@@ -76634,9 +76627,7 @@ Application code holds tasks on a `VTaskPath`. `Path.vtask` puts a `Callable` on
 
 ```
 
-~~~admonish warning title="A preview API"
-`parZipWith` runs its tasks through `Par`, which with [`Scope`](vtask_scope.md) and `ScopeJoiner` is built on Java 25's structured concurrency API, [JEP 505](https://openjdk.org/jeps/505), a preview feature. Their class files are marked as using it. Code that names `Par`, `Scope` or `ScopeJoiner` needs `--enable-preview` to compile and to run. Code that reaches them only through a Path, such as a `VTaskPath`'s `zipWith`, `zipWith3`, `parZipWith` or `race`, compiles without it and needs it when it runs. The JDK's API may change in a later release; your code calls the library's types, not the JDK's.
-~~~
+`parZipWith` runs its tasks through [`Par`](#parallel-composition-with-par), which forks each onto a virtual thread of its own. It needs no preview feature, as [Prerequisites](../quickstart.md#prerequisites) says.
 
 `LIVE_RATES` and `RATES_DOWN` stand in for the rate service, answering 1.17 or failing. `COURIER` stands in for the courier, which quotes 7.99 and counts its quotes in `QUOTES`. `ORDER` is worth 92.50 in pounds, and `inEuros` adds the shipping and converts the sum, so the live rate gives (92.50 + 7.99) × 1.17 = 117.57:
 
@@ -76904,7 +76895,7 @@ A `Scope` is where they join up: it forks its tasks, and the `VTask` from its `j
 
 ## Tasks that start and end together {#tasks-that-start-and-end-together}
 
-A task handed to an `ExecutorService` can outlive the method that submitted it, and a failure in one task leaves the others running. Java 25's `StructuredTaskScope` ([JEP 505](https://openjdk.org/jeps/505)) ties tasks to a block instead, as [Nathaniel J. Smith's essay](https://vorpus.org/blog/notes-on-structured-concurrency-or-go-statement-considered-harmful/) argued for: they are forked inside a `try`, and the block does not end until each has finished. A `Scope` holds the same shape as a value. You fork `VTask`s into it. `join()` gives a `VTask` that, when it runs, opens a scope of the same kind, forks each task on a virtual thread of its own, and waits for them. It needs no preview feature; the opt-in `hkj-structured-jdk25` module runs it on the JDK's `StructuredTaskScope` itself.
+A task handed to an `ExecutorService` can outlive the method that submitted it, and a failure in one task leaves the others running. Java 25's `StructuredTaskScope` ([JEP 505](https://openjdk.org/jeps/505)) ties tasks to a block instead, as [Nathaniel J. Smith's essay](https://vorpus.org/blog/notes-on-structured-concurrency-or-go-statement-considered-harmful/) argued for: they are forked inside a `try`, and the block does not end until each has finished. A `Scope` holds the same shape as a value. You fork `VTask`s into it. `join()` gives a `VTask` that, when it runs, opens a scope of the same kind, forks each task on a virtual thread of its own, and waits for them. It needs no preview feature. The opt-in [`hkj-structured-jdk25` module](../tooling/preview_engine.md) runs it on the JDK's `StructuredTaskScope` itself.
 
 The code on this page uses these imports, with `Order` and `LineItem` from the order records the [Optics](../optics/ch_intro.md) chapter introduces:
 
@@ -77122,7 +77113,7 @@ One policy serves any number of scopes:
 
 A `ScopeJoiner` holds its configuration, not a scope's state. Each call to `joiner()` returns a new joiner, because a scope needs one that no other scope has used.
 
-The policy also serves a `StructuredTaskScope` you open yourself. That needs the opt-in `io.github.higher-kinded-j:hkj-structured-jdk25` module, on JDK 25 with `--enable-preview`, whose `StructuredJoiners.of` gives the JDK's `Joiner`. This one example is in that module's [StructuredBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-structured-jdk25/src/test/java/org/higherkindedj/structured/StructuredBook.java), and imports `java.util.concurrent.StructuredTaskScope` and `org.higherkindedj.structured.StructuredJoiners`:
+The policy also serves a `StructuredTaskScope` you open yourself. That needs the [opt-in `hkj-structured-jdk25` module](../tooling/preview_engine.md), on JDK 25 with `--enable-preview`, whose `StructuredJoiners.of` gives the JDK's `Joiner`. This one example is in that module's [StructuredBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-structured-jdk25/src/test/java/org/higherkindedj/structured/StructuredBook.java), and imports `java.util.concurrent.StructuredTaskScope` and `org.higherkindedj.structured.StructuredJoiners`:
 
 ```java
   static List<BigDecimal> twoQuotesByHand(ScopeJoiner<BigDecimal, List<BigDecimal>> policy)
@@ -77355,7 +77346,7 @@ import org.higherkindedj.hkt.vtask.Par;
     // [open session-5, void session-5-label, close session-5]
 ```
 
-`and` gives a `Par.Tuple2`, a preview class, so code that calls `and` needs `--enable-preview`, whether or not it names `Par`, as the [VTask](vtask_monad.md#on-a-vtaskpath) page explains. `and(second, third)` holds three at once, as a `Par.Tuple3`. A `Resource` composed with `flatMap` or `and` reports a failed release as a `RuntimeException`, whose cause is the exception from the outermost release that threw.
+`and` gives a `Par.Tuple2`. `and(second, third)` holds three at once, as a `Par.Tuple3`. A `Resource` composed with `flatMap` or `and` reports a failed release as a `RuntimeException`, whose cause is the exception from the outermost release that threw.
 
 `map(f)` changes the value a resource gives, and its release still receives the value the acquire returned. `map` takes a plain `Function`, so a checked exception has to be handled inside `f`.
 
@@ -78568,10 +78559,6 @@ _Run the tasks for several elements at the same time, batch elements for a bulk 
 ## Several quotes at once {#several-quotes-at-once}
 
 `mapTask` runs one element's task at a time, so four courier quotes that each take a second take four seconds. `VStreamPar` runs several at once, each on a virtual thread.
-
-~~~admonish warning title="A preview API"
-`VStreamPar` is built on `StructuredTaskScope`, a preview feature in Java 25, so code that names it needs `--enable-preview` to compile and to run. `VStreamPath`'s `parEvalMap` and `parEvalMapUnordered` compile without it and need it when they run, as the [VTask](vtask_monad.md#on-a-vtaskpath) page explains for `VTaskPath`.
-~~~
 
 The code on this page uses the order feed and the `Courier` from the [VStream](vstream.md#reading-a-feed-one-page-at-a-time) page, with these imports:
 
@@ -79788,7 +79775,7 @@ Practise threading configuration with `Reader`, in Exercise 3 of [Tutorial 07: R
 
 <!-- Source: monads/context_scoped.md -->
 
-<!-- description: Read a request's trace id in Java with Context and ScopedValue: bind it around the run, see which forked threads inherit it, and default an unbound key. -->
+<!-- description: Read a request's trace id in Java with Context and ScopedValue: bind it around the run, register a key so forked tasks see it, and default an unbound key. -->
 
 # Context: Reading Scoped Values
 
@@ -79814,7 +79801,8 @@ Hooper will not accept the coroner's ruling: something did this, and he means to
 ~~~admonish info title="What You'll Learn"
 - Say what a `ScopedValue` changes about request context kept in a `ThreadLocal`
 - Read a trace id with `Context.asks`, and bind it with `ScopedValue.where` around running the task, not building it
-- Say which tasks see a binding: the forks of `Par` and `Scope`, and a timeout's task, see it; the thread `detachOnCancel` starts does not
+- Say which tasks see a binding: a timeout's task sees them all, and the forks of `Par` and `Scope` see those of registered keys
+- Register a key of your own, so the tasks you fork see it
 - Read keys of different types together, and give a default for a key nobody bound
 - Use `Context` in generic code through its `Monad` instance
 ~~~
@@ -79833,7 +79821,7 @@ A request handler that keeps its trace id in a `ThreadLocal` must set it at the 
 |---|---|---|
 | Changing the value | Any code that can reach it can `set` it, at any time | A nested call can bind a new value, and the outer value is back once that call returns |
 | How long it lasts | Until something calls `remove`, or the thread ends | Until the call that bound it returns |
-| Child threads | `InheritableThreadLocal` copies the values into each new thread, which costs every one storage of its own | The threads a `StructuredTaskScope` forks share the bindings of the thread that opened it |
+| Child threads | `InheritableThreadLocal` copies the values into each new thread, which costs every one storage of its own | A task forked for the request sees the bindings a library carries to it: [`Par` and `Scope` carry the bindings of registered keys](#which-threads-see-a-binding) |
 
 `Context<R, A>` reads a `ScopedValue<R>` and gives an `A`. Like [Reader](reader_monad.md), it needs a value that no method passes it. Unlike `Reader`, it finds that value in the bindings of the thread that runs it. Calling `get()` on the `ScopedValue` reads the value too. What a `Context` adds is that the read shows in its type, waits until the context runs, and composes with `map`, `flatMap` and `recover`.
 
@@ -79848,6 +79836,7 @@ import java.util.Locale;
 import org.higherkindedj.example.book.optics.cast.Order;
 import org.higherkindedj.hkt.context.Context;
 import org.higherkindedj.hkt.context.RequestContext;
+import org.higherkindedj.hkt.propagation.ContextPropagation;
 import org.higherkindedj.hkt.trymonad.Try;
 import org.higherkindedj.hkt.vtask.Par;
 import org.higherkindedj.hkt.vtask.VTask;
@@ -79905,7 +79894,11 @@ import org.higherkindedj.hkt.vtask.VTask;
 
 ## Which threads see a binding {#which-threads-see-a-binding}
 
-A binding belongs to the thread that runs the task. [`Par`](vtask_monad.md#parallel-composition-with-par) and [`Scope`](vtask_scope.md) fork their tasks from that thread, and each fork sees its bindings of each registered key. The request and security contexts register their keys, and one call registers a key of your own, in the static initialiser of the class that declares it: `ContextPropagation.register(KEY)`, from `org.higherkindedj.hkt.propagation`. An unregistered key reads as unbound in a fork. `VTask.timeout` runs its task on the thread that runs the timeout, so a timeout or a circuit breaker keeps a request's context, and the caller's `ThreadLocal`s too. `detachOnCancel` runs its task on a new virtual thread that nothing carries the bindings to, so it does not see them.
+A binding belongs to the thread that runs the task. Whether another thread sees it depends on how that thread was started:
+
+- **A forked task sees each registered key.** [`Par`](vtask_monad.md#parallel-composition-with-par) and [`Scope`](vtask_scope.md) fork their tasks from the running thread, and carry to each fork its binding of every [registered key](#a-key-of-your-own). The library registers its own, such as `TRACE_ID`.
+- **A timeout's task sees every binding.** `VTask.timeout` runs its task on the thread that runs the timeout, so a timeout or a circuit breaker keeps a request's context, and the caller's `ThreadLocal`s too.
+- **A detached task sees none.** `detachOnCancel` runs its task on a new virtual thread that nothing carries the bindings to.
 
 ```java
     VTask<String> both =
@@ -79925,10 +79918,10 @@ A binding belongs to the thread that runs the task. [`Par`](vtask_monad.md#paral
 ```mermaid
 flowchart TB
     accTitle: Which threads see a ScopedValue binding
-    accDescr: A call binds TRACE_ID to req-7 and runs a task. The thread running the task sees req-7, and so does a task VTask.timeout runs, since it runs on that thread. Par, Scope and parEvalMap fork their tasks in a structured scope opened on that thread, so each fork sees req-7 too. detachOnCancel starts a virtual thread of its own, where TRACE_ID is not bound.
+    accDescr: A call binds TRACE_ID to req-7 and runs a task. The thread running the task sees req-7, and so does a task VTask.timeout runs, since it runs on that thread. Par, Scope and parEvalMap fork their tasks from that thread and carry the registered key to each, so each fork sees req-7 too. detachOnCancel starts a virtual thread of its own, where TRACE_ID is not bound.
     bind["ScopedValue.where(TRACE_ID, req-7)<br/>.call(task::runSafe)"]
     running["the thread running the task<br/>sees req-7"]
-    forking["Par, Scope, parEvalMap<br/>fork in a StructuredTaskScope"]
+    forking["Par, Scope, parEvalMap<br/>fork and carry registered keys"]
     fork1["fork: sees req-7"]
     fork2["fork: sees req-7"]
     timed["VTask.timeout<br/>runs its task on that thread: sees req-7"]
@@ -79949,19 +79942,58 @@ flowchart TB
     class unbound error
 ```
 
-The diagram shows the binding reaching every thread forked by a structured scope opened on the running thread. It stops at a thread an operator starts by itself, even one that opens a scope of its own there. [`VStreamPar`](vstream_parallel.md) runs a stream's tasks at the same time, and its operators fall on both sides:
+The diagram shows the binding of a registered key, `TRACE_ID`, reaching every task forked from the running thread. It stops at a thread an operator starts by itself, even one that forks tasks of its own there. [`VStreamPar`](vstream_parallel.md) runs a stream's tasks at the same time, and its operators fall on both sides:
 
 | Operator | Its tasks see the caller's bindings |
 |---|---|
-| `Par`: `map2`, `map3`, `zip`, `zip3`, `all`, `traverse`, `race` | Yes |
-| `Scope`: `allSucceed`, `anySucceed`, `firstComplete`, `accumulating`, then `join`, with or without the scope's own `timeout` | Yes |
-| `VStreamPar.parEvalMap` | Yes |
+| `Par`: `map2`, `map3`, `zip`, `zip3`, `all`, `traverse`, `race` | Those of registered keys |
+| `Scope`: `allSucceed`, `anySucceed`, `firstComplete`, `accumulating`, then `join`, with or without the scope's own `timeout` | Those of registered keys |
+| `VStreamPar.parEvalMap` | Those of registered keys |
+| `VTaskPath.zipWith`, `zipWith3`, `parZipWith` and `race`, and a `ForPath`'s `par` steps | Those of registered keys: each runs through `Par` |
 | `VTask.timeout` | Yes: it runs its task on the thread that runs the timeout |
 | `VTaskPath.timeout` and `withTimeout`, and `Resilience.builder(task).withTimeout(duration)` | Yes: they run the task through `VTask.timeout` |
 | `CircuitBreaker.protect`, and `VTaskPath.withCircuitBreaker` | Yes: each call runs under the breaker's `callTimeout`, through `VTask.timeout` |
 | `detachOnCancel` and `runAsync` | No: each runs its task on a thread of its own, which may outlive the caller |
 | `VStreamPar.parEvalMapUnordered` | No: it runs its tasks, and reads the source, on threads of its own |
 | `VStreamPar.merge` of two or more streams | No: it reads each stream on a thread of its own |
+
+### A key of your own {#a-key-of-your-own}
+
+The request and security contexts register their [pre-built keys](#pre-built-keys). Register a key of your own once, in the static initialiser of the class that declares it, so no binding of it can exist before it is registered. `ContextPropagation` is in `org.higherkindedj.hkt.propagation`:
+
+```java
+  // The channel an order came in by: a key of the application's own
+  static final ScopedValue<String> CHANNEL = ScopedValue.newInstance();
+
+  static {
+    // A task that Par or Scope forks then sees CHANNEL as the forking thread has it bound
+    ContextPropagation.register(CHANNEL);
+  }
+
+  // A key nobody registered: a forked task finds it unbound
+  static final ScopedValue<String> CAMPAIGN = ScopedValue.newInstance();
+
+  // Reads a key in one fork of two, and gives what that fork saw
+  static VTask<String> readInAFork(ScopedValue<String> key) {
+    return Par.map2(
+        Context.ask(key).toVTask(), VTask.succeed("seen in a fork"), (value, where) -> value);
+  }
+
+```
+
+```java
+    Try<String> registered = ScopedValue.where(CHANNEL, "web").call(readInAFork(CHANNEL)::runSafe);
+    // Success(web)
+    Try<String> unregistered =
+        ScopedValue.where(CAMPAIGN, "spring").call(readInAFork(CAMPAIGN)::runSafe);
+    // Failure(java.util.NoSuchElementException: ScopedValue not bound)
+```
+
+A fork finds an unregistered key unbound, whatever the forking thread has bound. `get()` then throws, as `unregistered` shows, and `orElse` and `isBound()` take the unbound branch with no failure to warn you. So register every key a forked task reads.
+
+Some keys are not yours to register, such as a private one in another library. On JDK 25 the opt-in [`hkj-structured-jdk25` module](../tooling/preview_engine.md) forks through the JDK's own scope, where a fork sees every binding.
+
+### Onto a thread that sees none {#onto-a-thread-that-sees-none}
 
 To carry a value onto a thread that does not see it, read it on the thread that runs the task, then bind it again inside the task that `detachOnCancel` runs:
 
@@ -85257,6 +85289,11 @@ public final class OrderContext {
     public static final ScopedValue<String> TRACE_ID = ScopedValue.newInstance();
     public static final ScopedValue<String> TENANT_ID = ScopedValue.newInstance();
     public static final ScopedValue<Instant> DEADLINE = ScopedValue.newInstance();
+
+    static {
+        // Tasks that Par and Scope fork then see these keys
+        ContextPropagation.register(TRACE_ID, TENANT_ID, DEADLINE);
+    }
 }
 
 // Set context at workflow entry
@@ -85270,7 +85307,7 @@ ScopedValue
 String traceId = OrderContext.TRACE_ID.get();
 ```
 
-The key benefit: context values automatically propagate to child virtual threads when using structured concurrency. No more passing trace IDs through every method signature.
+The key benefit: the values of [registered keys](../monads/context_scoped.md#a-key-of-your-own) reach the tasks that `Par` and `Scope` fork. No more passing trace IDs through every method signature.
 
 ### Deadline Enforcement
 
@@ -86874,7 +86911,7 @@ limit.
 
 ### Structured Concurrency Throughout
 
-All parallelism in the pipeline uses `StructuredTaskScope`:
+All parallelism in the pipeline is structured, so forked tasks end before the scope that forked them:
 - `Par.map2` forks two tasks within a scope
 - `parEvalMap` forks a batch of tasks within a scope
 - `Scope.allSucceed` forks alert channels within a scope
@@ -87161,7 +87198,7 @@ Each exchange runs on its own **virtual thread**. Elements arrive in the shared 
 true **arrival order**.
 
 How it works internally:
-1. Each source stream is consumed on its own virtual thread within a `StructuredTaskScope`
+1. Each source stream is consumed on its own virtual thread within one scope
 2. Elements are pushed to a shared `LinkedBlockingQueue`
 3. The consumer pulls from the queue, getting elements in true arrival order
 4. If any source fails, the error propagates immediately and other sources are cancelled
@@ -87300,8 +87337,8 @@ automatic resource cleanup.
 ~~~
 
 ~~~admonish note title="Design Decision: Why Par.map2 over sequential flatMap?"
-`Par.map2` runs both lookups **simultaneously** on separate virtual threads via
-`StructuredTaskScope`. The alternative, `instrumentTask.flatMap(inst -> fxTask.map(...))`,
+`Par.map2` runs both lookups **simultaneously** on separate virtual threads.
+The alternative, `instrumentTask.flatMap(inst -> fxTask.map(...))`,
 runs them **sequentially**: the FX lookup waits for the instrument lookup to complete.
 For two 50ms API calls, `Par.map2` takes ~50ms total vs ~100ms sequential.
 
@@ -87340,7 +87377,7 @@ The risk calculator checks for:
 
 Both variants:
 - Run up to `concurrency` tasks at once: `parEvalMap` a batch at a time, and `parEvalMapUnordered` starting the next as each result is taken
-- Fork each element's VTask via `StructuredTaskScope`
+- Fork each element's VTask onto a virtual thread of its own
 - Make an element whose task fails a failure in its place, as `mapTask` does, so a `recover` after either carries on with the next element
 
 ~~~admonish note title="Design Decision: Why ordered for risk?"
@@ -87435,7 +87472,7 @@ the grouping predicate.
 - [VStream](../monads/vstream.md): core pull-based streaming type
 - [VStream Parallel Operations](../monads/vstream_parallel.md): deep dive on `parEvalMap` and `merge`
 - [VTask](../monads/vtask_monad.md): virtual thread effect type
-- [Structured Concurrency](../monads/vtask_scope.md): `Scope`, `Par`, and `StructuredTaskScope`
+- [Structured Concurrency](../monads/vtask_scope.md): `Scope` and `Par`
 ~~~
 
 ---
@@ -87570,8 +87607,8 @@ public VTask<Unit> dispatchOne(Alert alert) {
               join() ──▶ all succeeded ──▶ Alert₁ passes through
 ```
 
-`Scope.allSucceed` uses structured concurrency: all forked tasks run within a
-`StructuredTaskScope`, and if **any** channel fails, the entire dispatch fails fast and
+`Scope.allSucceed` uses structured concurrency: all forked tasks run within one
+scope, and if **any** channel fails, the entire dispatch fails fast and
 remaining channels are cancelled.
 
 ~~~admonish tip title="The Imperative Alternative"
@@ -88008,7 +88045,7 @@ starting the second.
 | **VStream Parallel** | [parEvalMap, merge, and concurrency](../monads/vstream_parallel.md) |
 | **VStream failures and cleanup** | [recoverWith and recover](../monads/vstream.md#when-an-element-fails), [onFinalize](../monads/vstream_resources.md#onfinalize-lightweight-cleanup) |
 | **VTask** | [Virtual thread effect type](../monads/vtask_monad.md) |
-| **Structured Concurrency** | [Scope, Par, StructuredTaskScope](../monads/vtask_scope.md) |
+| **Structured Concurrency** | [Scope and Par](../monads/vtask_scope.md) |
 | **Resilience** | [Retry, Circuit Breaker, Bulkhead, Saga](../resilience/ch_intro.md) |
 | **Order Processing** | [Another complete application example](examples_order.md) |
 
@@ -89123,7 +89160,7 @@ If we are struggling with an exercise:
 - **Basic functional concepts**: helpful but not required; we introduce them as needed
 
 ### Technical Setup
-- **Java 25**: the release the library is built on today, which preview features tie it to ([Prerequisites](../quickstart.md#prerequisites))
+- **Java 25 or later**, with no preview flag ([Prerequisites](../quickstart.md#prerequisites))
 - **Build tool**: Gradle or Maven with the Higher-Kinded-J dependencies configured
 - **IDE**: IntelliJ IDEA, Eclipse, or VS Code with Java extensions
 
@@ -90659,7 +90696,7 @@ Two journeys on virtual threads and structured concurrency. Scope & Resource bui
 **Tutorials**: 3 (VTask, VTaskPath, ForPath with VTaskPath) | **Exercises**: 28 (26 graded + 2 diagnostic)
 <!-- exercises: concurrency/TutorialVTask concurrency/TutorialVTaskPath concurrency/TutorialVTaskForPath -->
 
-**Requirements**: Java 25 (virtual threads and structured concurrency)
+**Requirements**: Java 25 or later
 
 ~~~admonish tip title="Where This Fits in the Bigger Picture"
 `VTask` is the deferred-effect type for virtual-thread-based concurrency; it is what we reach for when the `orders.find(id)` step in [One Line, Six Layers](../../hkts/one_line_six_layers.md) waits on a database, as it would in production. `VTaskPath` lifts `VTask` into the [Effect Path API](../effect/effect_journey.md), so the same fluent shape works for sync and async code.
@@ -90746,7 +90783,7 @@ Master virtual thread-based concurrency with functional composition.
 - Racing tasks with `Par.race`
 - Collecting results with `Par.all`
 
-**Key insight**: Par combinators use `StructuredTaskScope` under the hood, ensuring proper cancellation if any task fails.
+**Key insight**: Par combinators fork their tasks inside one scope, ensuring proper cancellation if any task fails.
 
 **Exercise 7**: Execute two tasks in parallel and combine results
 **Exercise 8**: Race multiple tasks and get the first result
@@ -92805,7 +92842,7 @@ ForPath.par(pathA, pathB) → Steps2 → .let() / .from() / .yield()
 ForPath.par(pathA, pathB, pathC) → Steps3 → .let() / .from() / .yield()
 ```
 
-For `VTaskPath`, `par()` spawns virtual threads via `StructuredTaskScope`, achieving true concurrency. For other Path types, execution is sequential but the code documents the dependency structure of your workflow.
+For `VTaskPath`, `par()` forks each step onto a virtual thread, achieving true concurrency. For other Path types, execution is sequential but the code documents the dependency structure of your workflow.
 
 ~~~admonish tip title="Read First"
 Before starting this tutorial, read the [ForPath Comprehension](../../effect/forpath_comprehension.md) chapter, particularly the [ForPath Parallel Composition](../../effect/forpath_par.md) section.
@@ -94019,7 +94056,7 @@ Even though code compiles, IDE shows red underlines.
 ### Tests Pass Locally But Fail in CI
 
 **Common causes**:
-1. **Java Version Mismatch**: Ensure CI uses Java 25, the release the library is built on today
+1. **Java Version Mismatch**: Ensure CI uses Java 25 or later
 2. **Annotation Processor Not Running**: CI build must run `clean build`, not just `test`
 3. **Encoding Issues**: Ensure UTF-8 encoding in build configuration
 
@@ -94078,9 +94115,9 @@ dependencies {
 ```
 
 #### "Execution failed for task ':compileJava'"
-**Fix**: Verify Java 25 is configured:
+**Fix**: Verify Java 25 or later is configured:
 ```bash
-java -version  # Should be 25
+java -version  # Should be 25 or later
 ```
 
 Update `build.gradle`:
@@ -94225,6 +94262,8 @@ The HKJ tooling reports the first kind before your code ever runs, and names the
 
 - **[Manual Gradle and Maven Setup](manual_setup.md)**: Full `build.gradle.kts` and `pom.xml` configuration for the projects that cannot use the build plugin (constrained environments, in-house build frameworks, or a conflicting plugin). The fallback, not the starting point.
 
+- **[Preview Features (Opt-In)](preview_engine.md)**: The `hkj-structured-jdk25` module, which runs `Par` and `Scope` on JDK 25's preview `StructuredTaskScope`. The library needs no preview feature; this page says what the opt-in gives, what it costs and how to turn it on.
+
 - **[Compile-Time Checks](compile_checks.md)**: A javac plugin that reports Path mistakes javac accepts, and adds a line naming the fix beside the errors it reports. Follows a strict no-false-positives policy.
 
 - **[Migration Recipes](openrewrite.md)**: The `hkj-openrewrite` recipe catalogue for upgrading between Higher-Kinded-J releases. Covers the 0.2.x to 0.3.0 arity migration, detection-only effect-algebra helpers, the 0.5.0 and 0.6.0 deprecation migrations and the 0.6.0 Path family; runnable from Gradle or Maven.
@@ -94246,14 +94285,15 @@ The HKJ tooling reports the first kind before your code ever runs, and names the
 
 1. [Build Plugins](gradle_plugin.md) - One-line project setup for Gradle and Maven (recommended)
 2. [Manual Gradle and Maven Setup](manual_setup.md) - Full manual build configuration (fallback)
-3. [Compile-Time Checks](compile_checks.md) - Path type mismatch detection
-4. [Migration Recipes](openrewrite.md) - OpenRewrite recipes for upgrading between releases
-5. [Diagnostics](diagnostics.md) - Configuration reporting and troubleshooting
-6. [Traversal Generator Plugins](generator_plugins.md) - Supported types and custom generators
-7. [PCollections Integration](pcollections_integration.md) - PCollections compatibility through `ListKind`
-8. [PCollections Optics](pcollections_optics.md) - `@GenerateTraversals` plugins for PCollections types
-9. [Claude Code Skills](claude_code_skills.md) - In-editor guidance via Claude Code
-10. [Testing With hkj-test](test_assertions.md) - Fluent assertions for HKJ types
+3. [Preview Features (Opt-In)](preview_engine.md) - The opt-in StructuredTaskScope engine for JDK 25
+4. [Compile-Time Checks](compile_checks.md) - Path type mismatch detection
+5. [Migration Recipes](openrewrite.md) - OpenRewrite recipes for upgrading between releases
+6. [Diagnostics](diagnostics.md) - Configuration reporting and troubleshooting
+7. [Traversal Generator Plugins](generator_plugins.md) - Supported types and custom generators
+8. [PCollections Integration](pcollections_integration.md) - PCollections compatibility through `ListKind`
+9. [PCollections Optics](pcollections_optics.md) - `@GenerateTraversals` plugins for PCollections types
+10. [Claude Code Skills](claude_code_skills.md) - In-editor guidance via Claude Code
+11. [Testing With hkj-test](test_assertions.md) - Fluent assertions for HKJ types
 
 ---
 
@@ -94434,14 +94474,14 @@ hkj {
 }
 ```
 
-With `preview = true` the plugin adds:
+[Preview Features (Opt-In)](preview_engine.md) says what the module gives, what it costs, and how to add it by hand. With `preview = true` the plugin adds:
 
 - `hkj-structured-jdk25` to `implementation`, which switches the engine with no change to your code
 - `--enable-preview` to `JavaCompile`, `Test`, `JavaExec`, and `Javadoc` tasks
 - `--release`, at the javadoc tool's version, to a `Javadoc` task that passes no `-source` or `--release` of its own: javadoc takes `--enable-preview` only beside one of the two. A task that passes javadoc `--add-exports` for a JDK module sets `options.source` instead, since javadoc refuses that beside `--release`
 
 ~~~admonish warning
-The module is built with JDK 25's preview features, so it runs on that release alone. A compile or test task on any other JDK fails with a message that says so, and a run on another JDK fails at its first parallel operation. The flag also marks your own class files, so the application needs JDK 25 and `--enable-preview` wherever it runs. To keep your own class files unmarked, leave `preview` off, add `hkj-structured-jdk25` yourself, and pass `--enable-preview` to each JVM that runs it, tests included; that JVM must still be JDK 25.
+The module is built with JDK 25's preview features, so it runs on that release alone. A compile or test task on any other JDK fails with a message that says so, and a run on another JDK fails at its first parallel operation. The application needs JDK 25 and `--enable-preview` wherever it runs with the module. The compiler marks a class file of yours only when it uses a preview API itself, so the rest load on any later JDK once the module is gone. To compile without the flag, leave `preview` off, add `hkj-structured-jdk25` yourself, and pass `--enable-preview` to each JVM that runs it, tests included; that JVM must still be JDK 25.
 ~~~
 
 On JDK 25, `preview = true` also serves preview features your own code uses. On any other JDK, leave `preview` off and add `--enable-preview` to your own compile, test and run tasks.
@@ -94517,7 +94557,7 @@ The plugin writes `<annotationProcessorPaths>` into every compiler execution, wh
 
 Without `preview`, the plugin sets the compiler's `<release>` to 25 only when the build names none, so a build that names a lower one must raise it: `hkj-core` is compiled for Java 25.
 
-`<preview>true</preview>` is the Maven form of [Opting In to the Preview Engine](#preview-engine). It adds `hkj-structured-jdk25`, sets the compiler's release to 25 with `<enablePreview>`, in place of a release the build names, and adds `--enable-preview` to surefire's `argLine`. Maven itself must then run on JDK 25, or the build stops with a message that says so, unless the build names its own compiler JDK through a toolchain or the compiler's forked `<executable>`. The tests then need JDK 25 too, through the same toolchain or surefire's `<jvm>`. `mvn hkj:diagnostics` prints the engine as `Scope engine`.
+`<preview>true</preview>` is the Maven form of [Opting In to the Preview Engine](#preview-engine). It adds `hkj-structured-jdk25`, sets the compiler's release to 25 with `<enablePreview>`, in place of a release the build names, and adds `--enable-preview` to surefire's `argLine`. A compiler execution that names a release different from the plugin's keeps its release and gets no preview setting. Failsafe reads the same `argLine` property, but an `<argLine>` its own configuration writes needs the flag added by hand. Maven itself must then run on JDK 25, or the build stops with a message that says so, unless the build names its own compiler JDK through a toolchain or the compiler's forked `<executable>`. The tests then need JDK 25 too, through the same toolchain or surefire's `<jvm>`. `mvn hkj:diagnostics` prints the engine as `Scope engine`.
 
 ### Manual Maven Setup
 
@@ -94550,7 +94590,7 @@ Projects that cannot apply the Maven plugin should see [Manual Gradle and Maven 
 
 Most projects should use the [HKJ build plugin](gradle_plugin.md): a single line replaces all the boilerplate below. This page documents the full manual configuration for the projects that cannot use the plugin (constrained environments, in-house build frameworks, or plugins that conflict with the HKJ plugin). If the plugin is an option for you, start there instead.
 
-Both configurations below pin the release to **25** and enable preview features, which go together: `javac` accepts `--enable-preview` only for the release it is running on, so the toolchain has to be Java 25 as well. [Prerequisites](../quickstart.md#prerequisites) explains what the flag is for, and where it is genuinely needed. A Maven build that sets neither a release nor a source compiles at Java 8, where the mapping processors [refuse every spec](../mapping/rules.md#java-level).
+Both configurations on this page set the release to **25**, the lowest the library runs on; a later release works as well. Neither needs a preview flag. To run `Par` and `Scope` on JDK 25's preview `StructuredTaskScope`, see [Preview Features (Opt-In)](preview_engine.md#by-hand). A Maven build that sets neither a release nor a source compiles at Java 8, where the mapping processors [refuse every spec](../mapping/rules.md#java-level).
 
 The Spring Boot starter, and the processor that generates `@HkjHttpClient` clients, are not covered here: [Declarative HTTP Clients](../spring/declarative_http_clients.md#step-1-add-the-starter) shows both, for Gradle and Maven.
 
@@ -94575,18 +94615,9 @@ dependencies {
     annotationProcessor("io.github.higher-kinded-j:hkj-processor-plugins:LATEST_VERSION")
 }
 
-// Enable Java preview features, for code that reaches the preview classes (see Prerequisites).
 // -parameters and -implicit:class keep incremental builds sound (see Incremental compilation).
 tasks.withType<JavaCompile>().configureEach {
-    options.compilerArgs.addAll(listOf("--enable-preview", "-parameters", "-implicit:class"))
-}
-
-tasks.withType<Test>().configureEach {
-    jvmArgs("--enable-preview")
-}
-
-tasks.withType<JavaExec>().configureEach {
-    jvmArgs("--enable-preview")
+    options.compilerArgs.addAll(listOf("-parameters", "-implicit:class"))
 }
 ```
 
@@ -94610,7 +94641,6 @@ repositories {
 ```xml
 <properties>
     <maven.compiler.release>25</maven.compiler.release>
-    <maven.compiler.enablePreview>true</maven.compiler.enablePreview>
 </properties>
 
 <dependencies>
@@ -94638,25 +94668,6 @@ repositories {
                 </annotationProcessorPaths>
             </configuration>
         </plugin>
-        <!-- Enable preview features for tests, for code that reaches the preview classes -->
-        <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-surefire-plugin</artifactId>
-            <configuration>
-                <argLine>--enable-preview</argLine>
-            </configuration>
-        </plugin>
-        <!-- Enable preview features for application execution, for code that reaches the preview classes -->
-        <plugin>
-            <groupId>org.codehaus.mojo</groupId>
-            <artifactId>exec-maven-plugin</artifactId>
-            <configuration>
-                <executable>java</executable>
-                <arguments>
-                    <argument>--enable-preview</argument>
-                </arguments>
-            </configuration>
-        </plugin>
     </plugins>
 </build>
 ```
@@ -94680,7 +94691,7 @@ For SNAPSHOT versions, add the Sonatype snapshots repository to your `pom.xml`:
 ---
 
 ~~~admonish tip title="Prefer the Plugin"
-The [HKJ build plugin](gradle_plugin.md) handles all of the above (dependencies, compiler flags, annotation processors, and compile-time Path type checking, with the preview flags when you set `preview = true`) with a single `plugins { }` block. Unless you have a specific reason to avoid it, the plugin is the recommended path.
+The [HKJ build plugin](gradle_plugin.md) handles all of the above (dependencies, compiler flags, annotation processors, and compile-time Path type checking) with a single `plugins { }` block. Unless you have a specific reason to avoid it, the plugin is the recommended path.
 ~~~
 
 ---
@@ -94856,6 +94867,146 @@ If what it waits for never appears, the processor generates nothing for the decl
 ---
 
 **Previous:** [Build Plugins](gradle_plugin.md)
+**Next:** [Preview Features (Opt-In)](preview_engine.md)
+
+<!-- Source: tooling/preview_engine.md -->
+
+<!-- description: Run Higher-Kinded-J's Par and Scope on JDK 25's preview StructuredTaskScope with the opt-in hkj-structured-jdk25 module, in Gradle or Maven. -->
+
+# Preview Features (Opt-In)
+
+~~~admonish info title="What You'll Learn"
+- Decide whether the opt-in `hkj-structured-jdk25` module is worth what it costs
+- Turn it on through the build plugins, or by hand
+- Fix a JVM that cannot load it, from the message it gives
+~~~
+
+Higher-Kinded-J needs no preview feature. [`Par`](../monads/vtask_monad.md#parallel-composition-with-par), [`Scope`](../monads/vtask_scope.md) and the [parallel stream operations](../monads/vstream_parallel.md) fork their tasks onto virtual threads through an engine of the library's own, on Java 25 or any later release.
+
+Java has a structured concurrency API of its own, `StructuredTaskScope`, which is a preview feature in JDK 25. The `hkj-structured-jdk25` module runs the same operations on it. Nothing in your code changes: with the module on the class path or the module path, `Par` and `Scope` use the JDK's scope.
+
+---
+
+## What It Gives {#what-it-gives}
+
+| | The default engine | With `hkj-structured-jdk25` |
+|---|---|---|
+| Java release | 25 or later | 25 only |
+| `--enable-preview` | Not needed | Needed, at run time and for tests |
+| `ScopedValue` bindings a forked task sees | Those of [registered keys](../monads/context_scoped.md#which-threads-see-a-binding) | Every binding of the thread that forked it |
+| A `ScopeJoiner` in a `StructuredTaskScope` you open yourself | Not available | `StructuredJoiners.of(joiner)` |
+
+Choose it in one of two cases:
+
+- **A forked task must see a `ScopedValue` you cannot register**, such as a private key in another library. This covers the tasks `Par`, `Scope` and `parEvalMap` fork, and not the stream operations that [read on threads of their own](../monads/context_scoped.md#onto-a-thread-that-sees-none).
+- **You open a `StructuredTaskScope` of your own**, and want a [`ScopeJoiner`](../monads/vtask_scope.md#a-joiner-of-your-own) to decide its result.
+
+Otherwise leave it off, and [register your own keys](../monads/context_scoped.md#a-key-of-your-own). For preview features in your own code, see the [plugin page](gradle_plugin.md#preview-engine): this module is not needed for them.
+
+~~~admonish warning title="What it costs"
+The module is built with JDK 25's preview features, so its classes load on JDK 25 alone, and only with `--enable-preview`. Every JVM that runs your code needs both: the application, its tests, and each tool that loads it.
+~~~
+
+---
+
+## With the Build Plugins {#with-the-plugins}
+
+Set `preview` in the plugin's configuration. The plugin adds the module and passes `--enable-preview` to the compiler and to the tests. A class of yours that uses a preview API itself, as a caller of `StructuredJoiners.of` does, is marked by the compiler and needs JDK 25 as well. The rest of your class files stay unmarked.
+
+```gradle
+// build.gradle.kts
+hkj {
+    preview = true
+}
+```
+
+```xml
+<!-- pom.xml, in the hkj-maven-plugin's <configuration> -->
+<preview>true</preview>
+```
+
+Compiling and testing then need JDK 25, and the build stops with a message that says so on another. A Maven build that names its own compiler JDK, through a toolchain or a forked `<executable>`, is not checked: make sure that JDK and the one the tests run on are both 25. The Maven plugin does not configure `exec-maven-plugin` or Javadoc, so pass the flag to those yourself. [Opting In to the Preview Engine](gradle_plugin.md#preview-engine) has the detail for each build tool.
+
+---
+
+## By Hand {#by-hand}
+
+Add the module beside `hkj-core`, at the same version, and pass the flag to each JVM that runs your code.
+
+```gradle
+// build.gradle.kts
+dependencies {
+    implementation("io.github.higher-kinded-j:hkj-structured-jdk25:LATEST_VERSION")
+}
+
+tasks.withType<Test>().configureEach {
+    jvmArgs("--enable-preview")
+}
+
+tasks.withType<JavaExec>().configureEach {
+    jvmArgs("--enable-preview")
+}
+```
+
+```xml
+<!-- pom.xml -->
+<dependency>
+    <groupId>io.github.higher-kinded-j</groupId>
+    <artifactId>hkj-structured-jdk25</artifactId>
+    <version>LATEST_VERSION</version>
+</dependency>
+
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId>
+    <configuration>
+        <argLine>--enable-preview</argLine>
+    </configuration>
+</plugin>
+```
+
+The Maven snippet covers the tests. For `exec:exec`, add `--enable-preview` to its arguments; `exec:java` runs inside Maven's own JVM, which takes the flag from `MAVEN_OPTS`.
+
+Your own code compiles without the flag, and its class files then carry no preview marker. Removing the module, and the JVM flag with it, is all it takes to run on a later JDK.
+
+Code that names `StructuredJoiners` or `StructuredTaskScope` is the exception. It must be compiled at release 25 with `--enable-preview`, which `preview = true` in a build plugin sets up.
+
+---
+
+## When the JDK or the Flag Is Wrong {#when-it-cannot-load}
+
+With the module present, a JVM that cannot load it fails each parallel operation, at the first one it runs. It does not fall back to the default engine, since you asked for another. The failure is an `IllegalStateException`:
+
+```text
+The ScopeEngine provided on the class path or module path could not be loaded on Java 26
+(<the error that stopped it loading>). If it is hkj-structured-jdk25, that module
+runs only on JDK 25 with --enable-preview: run on JDK 25 with the flag, or remove the module.
+Or set -Dhkj.scope.engine=virtual to run the default engine with the module still present.
+```
+
+| You see it | Do this |
+|---|---|
+| On JDK 25 | Pass `--enable-preview` to that JVM |
+| On another JDK | Run on JDK 25, or take the module off the path |
+| In one tool or test run that cannot have the flag | Pass `-Dhkj.scope.engine=virtual`, which keeps the default engine for that JVM |
+
+`./gradlew hkjDiagnostics` and `mvn hkj:diagnostics` print the engine a build declares, as `Scope engine`: [Diagnostics](diagnostics.md) shows the output.
+
+---
+
+## Other Java Releases {#other-java-releases}
+
+A preview API can change from one release to the next, and this one did after JDK 25, so the module is built for that release alone. On a later JDK, use the default engine. Running on a `StructuredTaskScope` that is no longer a preview API is not supported yet.
+
+~~~admonish tip title="See Also"
+- [Build Plugins](gradle_plugin.md#preview-engine): what `preview = true` adds in Gradle and in Maven
+- [Context](../monads/context_scoped.md#which-threads-see-a-binding): which bindings a forked task sees, and how to register a key
+- [Scope](../monads/vtask_scope.md#a-joiner-of-your-own): a `ScopeJoiner` in a `StructuredTaskScope` you open yourself
+~~~
+
+---
+
+**Previous:** [Manual Gradle and Maven Setup](manual_setup.md)
 **Next:** [Compile-Time Checks](compile_checks.md)
 
 <!-- Source: tooling/compile_checks.md -->
@@ -95154,7 +95305,7 @@ anything the compiler cannot see.
 
 ---
 
-**Previous:** [Manual Gradle and Maven Setup](manual_setup.md)
+**Previous:** [Preview Features (Opt-In)](preview_engine.md)
 **Next:** [Migration Recipes](openrewrite.md)
 
 <!-- Source: tooling/openrewrite.md -->
@@ -95593,8 +95744,8 @@ HKJ Configuration:
 | Section | What It Shows |
 |---------|--------------|
 | **Version** | The HKJ library version used for all dependencies |
-| **Preview features** | Whether `preview` is on: `hkj-structured-jdk25` and `--enable-preview` added to compile, test, exec, and javadoc tasks |
-| **Scope engine** | What runs `Par` and `Scope`: the library's own engine, or `StructuredTaskScope` when the build has `hkj-structured-jdk25`, through `preview` or added by hand. It reads the dependencies the build declares, so it does not show a JVM run with `-Dhkj.scope.engine=virtual` |
+| **Preview features** | Whether `preview` is on: `hkj-structured-jdk25` and `--enable-preview` added to the compiler and the tests, and in Gradle to exec and javadoc tasks |
+| **Scope engine** | What runs `Par` and `Scope`: the library's own engine, or `StructuredTaskScope` when the build has `hkj-structured-jdk25`, through `preview` or added by hand. It reads the dependencies the build declares, so it shows neither a module that only another library brings in nor a JVM run with `-Dhkj.scope.engine=virtual` |
 | **Spring integration** | Whether `hkj-spring-boot-starter` and the `@HkjHttpClient` processor are included |
 | **Compile-time checks** | Which compile-time checks are active |
 | **Dependencies added** | The exact Maven coordinates added to each configuration |
@@ -97024,7 +97175,7 @@ Stepping is atomic (safe to advance from the test thread while virtual threads r
 
 ## Java 25: One-line Module Import
 
-`hkj-test` is published as a proper JPMS module named `org.higherkindedj.test`. On Java 25 with `--enable-preview` (already enabled across the HKJ project), JEP 511's module-import syntax reduces the per-class import boilerplate to a single line:
+`hkj-test` is published as a proper JPMS module named `org.higherkindedj.test`. JEP 511's module-import syntax, standard from Java 25, reduces the per-class import boilerplate to a single line:
 
 ```java
 import module org.higherkindedj.test;
@@ -105915,7 +106066,7 @@ Scope.<Result>allSucceed()
 // Guaranteed: both tasks complete before we continue
 ```
 
-**No preview feature needed:** `Scope` and `ScopeJoiner` run on virtual threads through Higher-Kinded-J's own engine. Java's structured concurrency API (JEP 505/525) is in preview; the opt-in `hkj-structured-jdk25` module runs them on it, on JDK 25 with `--enable-preview`.
+**No preview feature needed:** `Scope` and `ScopeJoiner` run on virtual threads through Higher-Kinded-J's own engine. Java's structured concurrency API (JEP 505/525) is in preview; the opt-in [`hkj-structured-jdk25` module](../tooling/preview_engine.md) runs them on it, on JDK 25 with `--enable-preview`.
 
 **Related:** [Scope](#scope), [ScopeJoiner](#scopejoiner), [Virtual Thread](#virtual-thread)
 
@@ -106440,6 +106591,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 
 ## Documentation {#documentation}
 
+- **The book describes a library that needs no preview feature** ([#1882](https://github.com/higher-kinded-j/higher-kinded-j/issues/1882)). Quickstart, manual setup and the pages on `Par`, `Scope` and the parallel stream operations drop `--enable-preview`. The Context page shows how to register a key of your own. A new page, [Preview Features (Opt-In)](../tooling/preview_engine.md), covers the `hkj-structured-jdk25` module.
 - **The Path Types page lists every Path** ([#1715](https://github.com/higher-kinded-j/higher-kinded-j/issues/1715)). Its Quick Reference, its list by category and its summary gain the eight it left out, from `CompletableFuturePath` to `WriterPath`. The glossary's Effect Path entry links to the Quick Reference, in place of a shorter table.
 - **`ConsoleProgram` in the examples gives each instruction a continuation** ([#1295](https://github.com/higher-kinded-j/higher-kinded-j/issues/1295)). Its functor's `map` ignored its function and returned the instruction unchanged, so its interpreters wrapped each result in `Free.pure` to make up for it. Now `map` composes onto the continuation, and the interpreters hand it their result, as for an `@EffectAlgebra` instruction set.
 - **The mocking interpreter in `OpticInterpretersExample` uses its stub** ([#1296](https://github.com/higher-kinded-j/higher-kinded-j/issues/1296)). Part 5 printed real balances as mocked, because the program never read through a getter and the stub was keyed by a lens no operation carried. The program now reads the balance first, and a stubbed balance sends it down the branch where the transfer fails.
@@ -108563,7 +108715,7 @@ The `hkj-benchmarks` module's benchmark classes cover every major type in the li
 | `IOBenchmark` | `IO<A>` | Lazy construction and platform thread execution |
 | `VTaskBenchmark` | `VTask<A>` | Virtual thread execution, map/flatMap chains |
 | `VStreamBenchmark` | `VStream<A>` | Pull-based stream construction, combinator pipelines, parallel ops, chunking, Java Stream comparison |
-| `VTaskParBenchmark` | `Par` combinators | Parallel zip, all, race, traverse via StructuredTaskScope |
+| `VTaskParBenchmark` | `Par` combinators | Parallel zip, all, race and traverse, each task on a virtual thread |
 | `ScopeBenchmark` | `Scope`, `Resource` | Scope joiner strategies (allSucceed, anySucceed, accumulating), Resource bracket overhead |
 
 ### Effect Path Wrappers
@@ -108686,8 +108838,8 @@ For figures worth quoting, run the benchmark jar directly: more iterations, four
 
 ```bash
 ./gradlew :hkj-benchmarks:jmhJar
-java --enable-preview -jar hkj-benchmarks/build/libs/hkj-benchmarks-<version>-jmh.jar MappingBenchmark \
-  -wi 3 -w 1s -i 5 -r 1s -f 4 -bm avgt -tu ns -jvmArgs "--enable-preview" -prof gc
+java -jar hkj-benchmarks/build/libs/hkj-benchmarks-<version>-jmh.jar MappingBenchmark \
+  -wi 3 -w 1s -i 5 -r 1s -f 4 -bm avgt -tu ns -prof gc
 ```
 
 Run it on a quiet machine. Another build running at the same time shows up as forks that disagree with each other.

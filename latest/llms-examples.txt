@@ -1410,6 +1410,11 @@ public final class OrderContext {
     public static final ScopedValue<String> TRACE_ID = ScopedValue.newInstance();
     public static final ScopedValue<String> TENANT_ID = ScopedValue.newInstance();
     public static final ScopedValue<Instant> DEADLINE = ScopedValue.newInstance();
+
+    static {
+        // Tasks that Par and Scope fork then see these keys
+        ContextPropagation.register(TRACE_ID, TENANT_ID, DEADLINE);
+    }
 }
 
 // Set context at workflow entry
@@ -1423,7 +1428,7 @@ ScopedValue
 String traceId = OrderContext.TRACE_ID.get();
 ```
 
-The key benefit: context values automatically propagate to child virtual threads when using structured concurrency. No more passing trace IDs through every method signature.
+The key benefit: the values of [registered keys](../monads/context_scoped.md#a-key-of-your-own) reach the tasks that `Par` and `Scope` fork. No more passing trace IDs through every method signature.
 
 ### Deadline Enforcement
 
@@ -3027,7 +3032,7 @@ limit.
 
 ### Structured Concurrency Throughout
 
-All parallelism in the pipeline uses `StructuredTaskScope`:
+All parallelism in the pipeline is structured, so forked tasks end before the scope that forked them:
 - `Par.map2` forks two tasks within a scope
 - `parEvalMap` forks a batch of tasks within a scope
 - `Scope.allSucceed` forks alert channels within a scope
@@ -3314,7 +3319,7 @@ Each exchange runs on its own **virtual thread**. Elements arrive in the shared 
 true **arrival order**.
 
 How it works internally:
-1. Each source stream is consumed on its own virtual thread within a `StructuredTaskScope`
+1. Each source stream is consumed on its own virtual thread within one scope
 2. Elements are pushed to a shared `LinkedBlockingQueue`
 3. The consumer pulls from the queue, getting elements in true arrival order
 4. If any source fails, the error propagates immediately and other sources are cancelled
@@ -3453,8 +3458,8 @@ automatic resource cleanup.
 ~~~
 
 ~~~admonish note title="Design Decision: Why Par.map2 over sequential flatMap?"
-`Par.map2` runs both lookups **simultaneously** on separate virtual threads via
-`StructuredTaskScope`. The alternative, `instrumentTask.flatMap(inst -> fxTask.map(...))`,
+`Par.map2` runs both lookups **simultaneously** on separate virtual threads.
+The alternative, `instrumentTask.flatMap(inst -> fxTask.map(...))`,
 runs them **sequentially**: the FX lookup waits for the instrument lookup to complete.
 For two 50ms API calls, `Par.map2` takes ~50ms total vs ~100ms sequential.
 
@@ -3493,7 +3498,7 @@ The risk calculator checks for:
 
 Both variants:
 - Run up to `concurrency` tasks at once: `parEvalMap` a batch at a time, and `parEvalMapUnordered` starting the next as each result is taken
-- Fork each element's VTask via `StructuredTaskScope`
+- Fork each element's VTask onto a virtual thread of its own
 - Make an element whose task fails a failure in its place, as `mapTask` does, so a `recover` after either carries on with the next element
 
 ~~~admonish note title="Design Decision: Why ordered for risk?"
@@ -3588,7 +3593,7 @@ the grouping predicate.
 - [VStream](../monads/vstream.md): core pull-based streaming type
 - [VStream Parallel Operations](../monads/vstream_parallel.md): deep dive on `parEvalMap` and `merge`
 - [VTask](../monads/vtask_monad.md): virtual thread effect type
-- [Structured Concurrency](../monads/vtask_scope.md): `Scope`, `Par`, and `StructuredTaskScope`
+- [Structured Concurrency](../monads/vtask_scope.md): `Scope` and `Par`
 ~~~
 
 ---
@@ -3723,8 +3728,8 @@ public VTask<Unit> dispatchOne(Alert alert) {
               join() ──▶ all succeeded ──▶ Alert₁ passes through
 ```
 
-`Scope.allSucceed` uses structured concurrency: all forked tasks run within a
-`StructuredTaskScope`, and if **any** channel fails, the entire dispatch fails fast and
+`Scope.allSucceed` uses structured concurrency: all forked tasks run within one
+scope, and if **any** channel fails, the entire dispatch fails fast and
 remaining channels are cancelled.
 
 ~~~admonish tip title="The Imperative Alternative"
@@ -4161,7 +4166,7 @@ starting the second.
 | **VStream Parallel** | [parEvalMap, merge, and concurrency](../monads/vstream_parallel.md) |
 | **VStream failures and cleanup** | [recoverWith and recover](../monads/vstream.md#when-an-element-fails), [onFinalize](../monads/vstream_resources.md#onfinalize-lightweight-cleanup) |
 | **VTask** | [Virtual thread effect type](../monads/vtask_monad.md) |
-| **Structured Concurrency** | [Scope, Par, StructuredTaskScope](../monads/vtask_scope.md) |
+| **Structured Concurrency** | [Scope and Par](../monads/vtask_scope.md) |
 | **Resilience** | [Retry, Circuit Breaker, Bulkhead, Saga](../resilience/ch_intro.md) |
 | **Order Processing** | [Another complete application example](examples_order.md) |
 
