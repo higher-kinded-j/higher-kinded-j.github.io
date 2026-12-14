@@ -76916,11 +76916,7 @@ A `Scope` is where they join up: it forks its tasks, and the `VTask` from its `j
 
 ## Tasks that start and end together {#tasks-that-start-and-end-together}
 
-A task handed to an `ExecutorService` can outlive the method that submitted it, and a failure in one task leaves the others running. Java 25's `StructuredTaskScope` ([JEP 505](https://openjdk.org/jeps/505)) ties tasks to a block instead, as [Nathaniel J. Smith's essay](https://vorpus.org/blog/notes-on-structured-concurrency-or-go-statement-considered-harmful/) argued for: they are forked inside a `try`, and the block does not end until each has finished. A `Scope` holds the same shape as a value. You fork `VTask`s into it, and `join()` gives a `VTask` that, when it runs, opens a `StructuredTaskScope`, forks each task on a virtual thread of its own, and waits for them.
-
-~~~admonish warning title="A preview API"
-`Scope` and `ScopeJoiner` are built on `StructuredTaskScope`, a preview feature in Java 25, so code that uses them needs `--enable-preview` to compile and to run, as the [VTask](vtask_monad.md#on-a-vtaskpath) page explains.
-~~~
+A task handed to an `ExecutorService` can outlive the method that submitted it, and a failure in one task leaves the others running. Java 25's `StructuredTaskScope` ([JEP 505](https://openjdk.org/jeps/505)) ties tasks to a block instead, as [Nathaniel J. Smith's essay](https://vorpus.org/blog/notes-on-structured-concurrency-or-go-statement-considered-harmful/) argued for: they are forked inside a `try`, and the block does not end until each has finished. A `Scope` holds the same shape as a value. You fork `VTask`s into it. `join()` gives a `VTask` that, when it runs, opens a scope of the same kind, forks each task on a virtual thread of its own, and waits for them. It needs no preview feature; the opt-in `hkj-structured-jdk25` module runs it on the JDK's `StructuredTaskScope` itself.
 
 The code on this page uses these imports, with `Order` and `LineItem` from the order records the [Optics](../optics/ch_intro.md) chapter introduces:
 
@@ -77004,7 +77000,7 @@ Java's `StructuredTaskScope` takes a `Joiner`, which decides when the scope is d
 
 For a fallback that answers when the fast path fails, use `anySucceed`: `firstComplete` takes a failure if it comes first.
 
-The scope is opened on the thread that runs the `VTask`, so its tasks see that thread's `ScopedValue` bindings, such as the [request context](../effect/context_request.md). `named(...)` gives the scope a name, which a thread dump in JSON format shows.
+The scope is opened on the thread that runs the `VTask`, so its tasks see that thread's bindings of every registered `ScopedValue` key, such as the [request context](../effect/context_request.md)'s. [`ContextPropagation.register`](context_scoped.md#which-threads-see-a-binding) adds a key of your own. `named(...)` gives the scope a name, which `jcmd <pid> Thread.dump_to_file` shows in the name of each task's thread.
 
 ## Keeping every failure {#keeping-every-failure}
 
@@ -77079,11 +77075,11 @@ import java.time.Duration;
     // Failure(java.util.concurrent.TimeoutException: Scope timed out after PT0.05S)
 ```
 
-A scope's timeout cancels the tasks still running, as [`VTask.timeout`](vtask_monad.md#on-a-vtaskpath) cancels its one task. A task that ignores interruption, such as one spinning in a loop, holds the failure back until it finishes. Each run's timeout starts when that run opens its scope. A timeout of zero or less expires at once, so the run fails unless its tasks have already finished.
+A scope's timeout cancels the tasks still running, as [`VTask.timeout`](vtask_monad.md#on-a-vtaskpath) cancels its one task. A task that ignores interruption, such as one spinning in a loop, holds the failure back until it finishes. Each run's timeout starts when that run opens its scope. A timeout of zero or less expires at once: the run starts no task and fails with a `TimeoutException`.
 
 ## Running a scope again {#running-a-scope-again}
 
-A `Scope` is a description, like the `VTask` its `join()` returns. Each run of that `VTask` opens a `StructuredTaskScope` of its own, with a new `Joiner`. So you can run it again, retry it, or run it from several threads at once, and each run joins only the tasks it forked.
+A `Scope` is a description, like the `VTask` its `join()` returns. Each run of that `VTask` opens a scope of its own, with a new joiner. So you can run it again, retry it, or run it from several threads at once, and each run joins only the tasks it forked.
 
 Here the quote service is busy on its first call, and [`Retry`](../resilience/retry.md#vtask-native-retry) runs the same `prices` task again. These are the extra imports:
 
@@ -77118,42 +77114,39 @@ The first attempt fails. The second forks both tasks again and joins only those,
 
 ## A joiner of your own {#a-joiner-of-your-own}
 
-A `ScopeJoiner` is a joining policy on its own: `ScopeJoiner.allSucceed()`, `anySucceed()`, `firstComplete()` and `accumulating(mapper)` match the `Scope` factories. `Scope.withJoiner` takes one, and `ScopeJoiner.joiner()` builds the JDK's `Joiner` for a scope you open yourself. These are the extra imports:
+A `ScopeJoiner` is a joining policy on its own: `ScopeJoiner.allSucceed()`, `anySucceed()`, `firstComplete()` and `accumulating(mapper)` match the `Scope` factories. `Scope.withJoiner` takes one. This is the extra import:
 
 <!-- verify -->
 ```java
-import java.util.concurrent.StructuredTaskScope;
 import org.higherkindedj.hkt.vtask.ScopeJoiner;
 ```
 
-`twoQuotesByHand` opens a scope with a `Joiner` from the policy, as Java's own API asks:
-
-```java
-  static List<BigDecimal> twoQuotesByHand(
-      ScopeJoiner<BigDecimal, List<BigDecimal>> policy, Order order) throws InterruptedException {
-    try (var scope = StructuredTaskScope.open(policy.joiner())) {
-      scope.fork(() -> COURIERS.get(0).quote(order));
-      scope.fork(() -> COURIERS.get(1).quote(order));
-      return scope.join();
-    }
-  }
-
-```
-
-The same policy serves a `Scope` and the scope opened by hand:
+One policy serves any number of scopes:
 
 ```java
     ScopeJoiner<BigDecimal, List<BigDecimal>> everyQuote = ScopeJoiner.allSucceed();
 
-    // The same policy for a Scope, and for the StructuredTaskScope opened by hand
+    // One policy, for any number of scopes
     List<BigDecimal> viaScope =
         Scope.withJoiner(everyQuote).forkAll(quotesFrom(COURIERS, ORDER)).join().run();
     // [7.99, 6.50, 9.20]
-    List<BigDecimal> byHand = twoQuotesByHand(everyQuote, ORDER);
-    // [7.99, 6.50]
 ```
 
-A `ScopeJoiner` holds its configuration, not a scope's state. Each call to `joiner()` returns a new `Joiner`, because a `StructuredTaskScope` needs one that no other scope has used, so one `ScopeJoiner` serves any number of scopes.
+A `ScopeJoiner` holds its configuration, not a scope's state. Each call to `joiner()` returns a new joiner, because a scope needs one that no other scope has used.
+
+The policy also serves a `StructuredTaskScope` you open yourself. That needs the opt-in `io.github.higher-kinded-j:hkj-structured-jdk25` module, on JDK 25 with `--enable-preview`, whose `StructuredJoiners.of` gives the JDK's `Joiner`. This one example is in that module's [StructuredBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-structured-jdk25/src/test/java/org/higherkindedj/structured/StructuredBook.java), and imports `java.util.concurrent.StructuredTaskScope` and `org.higherkindedj.structured.StructuredJoiners`:
+
+```java
+  static List<BigDecimal> twoQuotesByHand(ScopeJoiner<BigDecimal, List<BigDecimal>> policy)
+      throws InterruptedException {
+    try (var scope = StructuredTaskScope.open(StructuredJoiners.of(policy))) {
+      scope.fork(() -> new BigDecimal("7.99"));
+      scope.fork(() -> new BigDecimal("6.50"));
+      return scope.join();
+      // [7.99, 6.50]
+    }
+  }
+```
 
 `ScopeJoiner.firstSuccessEither()` races tasks that each give an `Either`. The first `Right` wins and cancels the rest. A `Left` does not end the race; if every task gives one, the join gives a `Left` of all their errors, in fork order. A task that throws is not collected: with no `Right`, the join fails with its exception. [`VResultPath.firstSuccess`](../effect/path_vresult.md#outcome-aware-structured-concurrency) races typed paths through it.
 
@@ -77168,7 +77161,7 @@ A `ScopeJoiner` holds its configuration, not a scope's state. Each call to `join
 | `joinSafe()`, `joinEither()`, `joinMaybe()` | Give a `VTask` that holds a failure as a `Try`, an `Either` or a `Maybe` |
 | `taskCount()`, `hasTimeout()`, `getTimeout()` | Say how many tasks are forked, and whether a timeout is set |
 | `ScopeJoiner.allSucceed()` and the others, `firstSuccessEither()` | Give a joining policy, for `withJoiner` or a scope you open yourself |
-| `joiner.joiner()` | Gives a new JDK `StructuredTaskScope.Joiner` |
+| `joiner.joiner()` | Gives a new joiner, for one run of one scope |
 
 ## When to use a `Scope` {#when-to-use-a-scope}
 
@@ -78666,7 +78659,7 @@ sequenceDiagram
 
 The arrows to the right are pulls and forks, and the dashed arrows back are what each gives. A batch's results wait for its slowest task. The source is read again only after every result of the batch has been taken. The [tail](vstream.md#what-a-pull-gives) of the batch's last result is the next batch, so pull 5 reads the source and finds its end.
 
-The source is read on the thread that pulls, and each task runs on a virtual thread of its own, which sees the caller's `ScopedValue` bindings. A `concurrency` of 1 runs the tasks one at a time, as `mapTask` does, but each on a virtual thread.
+The source is read on the thread that pulls, and each task runs on a virtual thread of its own, which sees the caller's bindings of every [registered](context_scoped.md#which-threads-see-a-binding) `ScopedValue` key. A `concurrency` of 1 runs the tasks one at a time, as `mapTask` does, but each on a virtual thread.
 
 ## In order, or as each arrives {#in-order-or-as-each-arrives}
 
@@ -78693,7 +78686,7 @@ The quotes arrive in whatever order the courier answers, so the example sorts th
 | A slow task holds back | Its whole batch, and the next | Only its own result |
 | Reads ahead of the consumer | A batch of up to `concurrency` elements | Up to `concurrency` elements whose results are not yet pulled |
 | Reads the source on | The thread that pulls | A virtual thread of its own |
-| Tasks see the caller's `ScopedValue` bindings | Yes | No |
+| Tasks see the caller's registered `ScopedValue` bindings | Yes | No |
 
 `parEvalMapUnordered` starts the next element's task each time you take a result. If you stop reading part-way, close the tail you hold, or the run's thread is left waiting. `take` and the other operations that stop early close it for you.
 
@@ -79924,7 +79917,7 @@ import org.higherkindedj.hkt.vtask.VTask;
 
 ## Which threads see a binding {#which-threads-see-a-binding}
 
-A binding belongs to the thread that runs the task, and to the threads a `StructuredTaskScope` forks from it. [`Par`](vtask_monad.md#parallel-composition-with-par) and [`Scope`](vtask_scope.md) open their scope on the thread that runs the task, so the tasks they fork see its bindings. `VTask.timeout` runs its task on the thread that runs the timeout, so a timeout or a circuit breaker keeps a request's context, and the caller's `ThreadLocal`s too. `detachOnCancel` runs its task on a new virtual thread, not a fork of a structured scope, so it does not see them. `Par` and `Scope` are built on Java 25's structured concurrency API, a preview feature, so code that names them needs `--enable-preview`, as [On a `VTaskPath`](vtask_monad.md#on-a-vtaskpath) explains.
+A binding belongs to the thread that runs the task. [`Par`](vtask_monad.md#parallel-composition-with-par) and [`Scope`](vtask_scope.md) fork their tasks from that thread, and each fork sees its bindings of each registered key. The request and security contexts register their keys, and one call registers a key of your own, in the static initialiser of the class that declares it: `ContextPropagation.register(KEY)`, from `org.higherkindedj.hkt.propagation`. An unregistered key reads as unbound in a fork. `VTask.timeout` runs its task on the thread that runs the timeout, so a timeout or a circuit breaker keeps a request's context, and the caller's `ThreadLocal`s too. `detachOnCancel` runs its task on a new virtual thread that nothing carries the bindings to, so it does not see them.
 
 ```java
     VTask<String> both =
@@ -95470,9 +95463,9 @@ Two shapes are left to you:
 
 ### 0.7.0 deprecation migration {#070-deprecation-migration}
 
-Rewrites call sites of APIs deprecated in 0.6.0 for removal in 0.7.0 to their replacements. `parCollect` gives the list `toList()` gives: a stream is read one pull at a time, so it runs nothing in parallel, and [Parallel Operations](../monads/vstream_parallel.md) shows where parallel work goes instead. `foldFailureFirst` on `Try` and `TryPath` becomes `fold`, which from 0.6.0 takes the same two functions in the same order. Each use of the effect package's `NaturalTransformation` becomes `Natural`, which it extends, and which `GenericPath.mapK`, `foldMap` and `foldMapKind` take. `WriterPath.listen(log)`, which appends to the log, becomes `tell(log)`, which appends the same log. The Spring integration's `HttpHeaderCarrier` moves from `org.higherkindedj.spring.web.returnvalue` to `org.higherkindedj.spring.http`, whose type the old one extends. A [`@PathSource`](../effect/path_source.md#recovery-with-errortype) Path generated at `RECOVERABLE` takes its `MonadError` once: `of(kind, monad, monadError)` becomes `of(kind, monadError)`, and `pure` likewise.
+Rewrites call sites of APIs deprecated in 0.6.0 for removal in 0.7.0 to their replacements. `parCollect` gives the list `toList()` gives: a stream is read one pull at a time, so it runs nothing in parallel, and [Parallel Operations](../monads/vstream_parallel.md) shows where parallel work goes instead. `foldFailureFirst` on `Try` and `TryPath` becomes `fold`, which from 0.6.0 takes the same two functions in the same order. Each use of the effect package's `NaturalTransformation` becomes `Natural`, which it extends, and which `GenericPath.mapK`, `foldMap` and `foldMapKind` take. `WriterPath.listen(log)`, which appends to the log, becomes `tell(log)`, which appends the same log. The Spring integration's `HttpHeaderCarrier` moves from `org.higherkindedj.spring.web.returnvalue` to `org.higherkindedj.spring.http`, whose type the old one extends. A [`@PathSource`](../effect/path_source.md#recovery-with-errortype) Path generated at `RECOVERABLE` takes its `MonadError` once: `of(kind, monad, monadError)` becomes `of(kind, monadError)`, and `pure` likewise. A `ScopeJoiner.joiner()` call that gave the JDK's `StructuredTaskScope.Joiner` becomes `StructuredJoiners.of(scopeJoiner)`, since `joiner()` returns Higher-Kinded-J's own joiner from 0.7.0.
 
-Run it while your build is on 0.6.x, with `hkj-openrewrite` 0.6.x on the rewrite classpath, since 0.7.0 removes the methods and the types it matches. `toList()` compiles against 0.4.x and later, so the rewritten code builds on the release you are on. `RenameTryFoldFailureFirst` renames each call and method reference, only in a file whose `foldFailureFirst` is deprecated, as it is from 0.6.0. Before that, `fold` is missing (0.5.x) or takes the success function first (0.4.x), so it changes nothing there. The rewritten `Natural` code builds on 0.6.x, where `mapK` takes a `Natural` and `VStreamTransformations` returns one, and the rewritten `tell(log)` builds there too, as does the one-instance `of` or `pure` of a `@PathSource` Path. Build the project before the run: OpenRewrite reads each generated Path from the build, and without one the recipe finds nothing to change.
+Run it while your build is on 0.6.x, since 0.7.0 removes the methods and the types it matches. `toList()` compiles against 0.4.x and later, so the rewritten code builds on the release you are on. `RenameTryFoldFailureFirst` renames each call and method reference, only in a file whose `foldFailureFirst` is deprecated, as it is from 0.6.0. Before that, `fold` is missing (0.5.x) or takes the success function first (0.4.x), so it changes nothing there. The rewritten `Natural` code builds on 0.6.x, where `mapK` takes a `Natural` and `VStreamTransformations` returns one, and the rewritten `tell(log)` builds there too, as does the one-instance `of` or `pure` of a `@PathSource` Path. Build the project before the run: OpenRewrite reads each generated Path from the build, and without one the recipe finds nothing to change.
 
 | Recipe | Change |
 |--------|--------|
@@ -95483,6 +95476,9 @@ Run it while your build is on 0.6.x, with `hkj-openrewrite` 0.6.x on the rewrite
 | `org.higherkindedj.openrewrite.RenameWriterPathListenToTell` | `WriterPath.listen(log)` becomes `tell(log)`. A method reference such as `path::listen` becomes `path::tell`. `listen()`, with no argument, is left alone |
 | `org.higherkindedj.openrewrite.MoveHttpHeaderCarrierToHttpPackage` | Each use of `org.higherkindedj.spring.web.returnvalue.HttpHeaderCarrier` becomes `org.higherkindedj.spring.http.HttpHeaderCarrier` |
 | `org.higherkindedj.openrewrite.RemovePathSourceMonadArgumentRecipe` | A `RECOVERABLE` `@PathSource` Path's `of(kind, monad, monadError)` becomes `of(kind, monadError)`, and `pure(value, monad, monadError)` becomes `pure(value, monadError)`, where the call passes one instance twice, as a local variable, a parameter or a final field such as `OutcomeMonad.INSTANCE` |
+| `org.higherkindedj.openrewrite.WrapScopeJoinerInStructuredJoinersRecipe` | `scopeJoiner.joiner()` becomes `StructuredJoiners.of(scopeJoiner)` where `joiner()` gives a `StructuredTaskScope.Joiner`, as it does up to 0.6.x. A method reference such as `policy::joiner` is marked for you to write as a lambda. On 0.7.0 it changes nothing |
+
+The `joiner()` rewrite is in `hkj-openrewrite` 0.7.0 only, so take that version of the recipes; 0.6.x carries the rest. Its result is the one that does not build on 0.6.x. It names `StructuredJoiners`, from the opt-in `io.github.higher-kinded-j:hkj-structured-jdk25` module, which arrives with 0.7.0 and which the recipe does not add to your build. So run the migration as the last step before the move, then add the module, which needs JDK 25 with `--enable-preview`.
 
 The type change leaves one shape to you: a class that implements `NaturalTransformation` and overrides its `andThen` or `compose`, or a method overloaded for both types. The rewrite gives a clash that does not compile, since `Natural`'s methods bound the witness by `WitnessArity<?>`. Drop the override, or write the `Natural` signature, `<H extends WitnessArity<?>> Natural<F, H> andThen(Natural<G, H> after)`.
 
@@ -105795,7 +105791,7 @@ Resource<Lock> lock = Resource.make(
 
 ## Scope
 
-**Definition:** A fluent builder for structured concurrent computations in Higher-Kinded-J. Scope wraps Java's `StructuredTaskScope` with functional result handling, providing factory methods for common joining strategies. The `VTask` from `join()` can run any number of times, and each run joins only its own subtasks.
+**Definition:** A fluent builder for structured concurrent computations in Higher-Kinded-J. Scope adds functional result handling to structured concurrency, providing factory methods for common joining strategies. The `VTask` from `join()` can run any number of times, and each run joins only its own subtasks.
 
 **Factory Methods:**
 | Method | Behaviour |
@@ -105837,7 +105833,7 @@ VTask<Try<List<String>>> safe = Scope.<String>allSucceed()
 
 ## ScopeJoiner
 
-**Definition:** A reusable joining policy for Java 25's `StructuredTaskScope`. A `Scope` takes one to decide how its subtasks' results combine, and `joiner()` builds a new `StructuredTaskScope.Joiner` from it for each scope.
+**Definition:** A reusable joining policy. A `Scope` takes one to decide how its subtasks' results combine, and `joiner()` builds a new joiner from it for each scope.
 
 **Available Joiners:**
 | Joiner | Result Type | Behaviour |
@@ -105862,13 +105858,9 @@ VTask<List<String>> result = Scope.withJoiner(allSucceed)
     .fork(task1())
     .fork(task2())
     .join();
-
-// Access a Java 25 Joiner for interop: a new one for each StructuredTaskScope
-StructuredTaskScope.Joiner<String, List<String>> java25Joiner =
-    allSucceed.joiner();
 ```
 
-Each call to `joiner()` returns a new `Joiner`, so one `ScopeJoiner` can serve any number of scopes.
+Each call to `joiner()` returns a new joiner, so one `ScopeJoiner` can serve any number of scopes. On JDK 25 with `--enable-preview`, the opt-in `hkj-structured-jdk25` module's `StructuredJoiners.of(allSucceed)` gives a `StructuredTaskScope.Joiner` for a scope you open yourself.
 
 **Related:** [Scope](#scope), [Validated](data-effects.md#validated), [ScopeJoiner Documentation](../monads/vtask_scope.md)
 
@@ -105918,7 +105910,7 @@ Scope.<Result>allSucceed()
 // Guaranteed: both tasks complete before we continue
 ```
 
-**Preview API Notice:** Structured concurrency APIs in Java (JEP 505/525) are currently in preview. The `Scope` and `ScopeJoiner` abstractions in Higher-Kinded-J provide a buffer against potential API changes whilst the feature stabilises, expected in a near-future Java release.
+**No preview feature needed:** `Scope` and `ScopeJoiner` run on virtual threads through Higher-Kinded-J's own engine. Java's structured concurrency API (JEP 505/525) is in preview; the opt-in `hkj-structured-jdk25` module runs them on it, on JDK 25 with `--enable-preview`.
 
 **Related:** [Scope](#scope), [ScopeJoiner](#scopejoiner), [Virtual Thread](#virtual-thread)
 
@@ -106331,6 +106323,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 </section>
 
 ~~~admonish info title="At a glance"
+- **`Par`, `Scope` and the parallel stream operations need no `--enable-preview`**, so `hkj-core` runs on Java 25 and later, where it ran on Java 25 alone.
 - **A retry can wait as long as the failure asks**, such as a server's `Retry-After` or an open circuit's time left, where it used to follow its backoff schedule.
 - **A generated HTTP client can retry only the calls that are safe to repeat**, so one client repeats its GETs and sends its POSTs once.
 - **A list or set that `Monoids` and `Semigroups` combine cannot be changed**, so a change to one no longer shows in every value that shares it.
@@ -106428,6 +106421,10 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 
 ## Build and tooling {#build-and-tooling}
 
+- **`hkj-core` compiles and runs with no `--enable-preview`** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). `Par`, `Scope` and the parallel stream operations fork onto virtual threads through an engine of Higher-Kinded-J's own. No class in `hkj-core` is tied to one JDK release, so Java 25 is the lowest release the library runs on, not the only one.
+- **Forking two or three small tasks is about twice as fast as in 0.6.0** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). A build that uses the Gradle or Maven plugin still gets `--enable-preview` from it: set `preview = false` to drop the flag.
+- **`hkj-structured-jdk25` runs the same operations on the JDK's `StructuredTaskScope`** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). Add `io.github.higher-kinded-j:hkj-structured-jdk25`, which the BOM lists, on JDK 25 with `--enable-preview`. `Par` and `Scope` then use it with no change to your code, and a fork keeps every `ScopedValue` binding. Its Java module is `org.higherkindedj.structured`.
+- **That module fails loudly where it cannot load** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). On another JDK, or without the flag, each parallel operation fails with an `IllegalStateException` that says so. `-Dhkj.scope.engine=virtual` runs the default engine with the module still present.
 - **The checker's `path-type-mismatch` note writes `(...)` after a conversion that takes an argument** ([#1689](https://github.com/higher-kinded-j/higher-kinded-j/issues/1689)). It told a `MaybePath` step in an `EitherPath` chain to use `toEitherPath()`, which `MaybePath` lacks. It keeps `()` where an overload takes none. See [Compile-Time Checks](../tooling/compile_checks.md).
 
 ---
@@ -106476,12 +106473,18 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **On a platform thread, a timeout cannot cut a blocking socket read** ([#1862](https://github.com/higher-kinded-j/higher-kinded-j/pull/1862)). The timed task runs on the caller's thread, and only a virtual thread's interrupt stops a `java.net.Socket` read. So a JDBC call under a breaker on a servlet worker runs until its read ends. Use virtual threads, a read timeout, or `detachOnCancel()` before the timeout.
 - **An interrupt of the caller reaches a timed task directly** ([#1862](https://github.com/higher-kinded-j/higher-kinded-j/pull/1862)). The timeout throws `InterruptedException` when the task throws one or keeps the interrupt status, or the caller arrived interrupted. A task that swallows the interrupt silently passes its outcome through. If the time runs out before the task takes the interrupt, the `InterruptedException` still wins.
 - **`Free.foldMap` into a non-strict monad calls `map` once** ([#1745](https://github.com/higher-kinded-j/higher-kinded-j/issues/1745)). It no longer probes each instruction with `map` merely to inspect its value. Custom lazy monads observing `map` counts see fewer calls, and single-use lazy containers such as `Stream` are no longer touched by the discarded probe before `flatMap`.
+- **A forked task sees the bindings of registered `ScopedValue` keys only** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). It used to see every binding of the thread that forked it. It now sees those of the request and security contexts' keys, and of each key given to `ContextPropagation.register`, in `org.higherkindedj.hkt.propagation`.
+- **That covers every task `Par`, `Scope` or `parEvalMap` forks, and what is built on them** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). On a `VTaskPath` that is `zipWith`, `zipWith3`, `parZipWith` and `race`. Elsewhere it is a parallel `ForPath` step, `traverseWith`, `PathOps`' `sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask`, and `VResultPath.firstSuccess`, `allSucceed` and `allSucceedAccumulating`.
+- **An unregistered key reads as unbound in a fork** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). `get()` throws `NoSuchElementException: ScopedValue not bound`, and `orElse` and `isBound()` take the unbound branch without a word. Register a key of your own once, in the static initialiser of the class that declares it. For a key you cannot reach, add `hkj-structured-jdk25`, which keeps every binding.
+- **`Scope.accumulating` gives lists that cannot be changed, and refuses a null error** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). Adding to the list in its `Valid` or `Invalid` now throws `UnsupportedOperationException`: copy it first. An `errorMapper` that returns null fails the join with a `NullPointerException` that says so, where the null used to sit in the list of errors.
+- **A thread dump no longer groups forks under their scope** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). A `named` scope's forks are threads called `name/fork-1`, `name/fork-2` and so on, which `jcmd <pid> Thread.dump_to_file` lists; `jstack` shows no virtual thread. A scope's timeout is kept by one daemon thread, `hkj-scope-timer`. The `hkj-structured-jdk25` module keeps the JDK's grouping.
 
 ### What stops a build that compiled {#build-changes}
 
 | Area | Now fails the build | Do this | Issue |
 |---|---|---|---|
 | Effect Paths | A record pattern that takes `RetryEvent` apart into four components | Add a fifth, for `delaySource` | [#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800) |
+| Effect Paths | A `scopeJoiner.joiner()` passed to `StructuredTaskScope.open`, or kept as a `StructuredTaskScope.Joiner`: `joiner()` now returns Higher-Kinded-J's own `ScopeEngine.Joiner` | Add the `hkj-structured-jdk25` module and write `StructuredJoiners.of(scopeJoiner)`, as `MigrateDeprecationsTo0_7_0` does | [#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880) |
 | Optics | A `@ViaConstructor` `parameterOrder` that passes another value to a constructor parameter `geteMail()` reads, or, with `-Werror`, one that leaves that parameter out | Write the order the message offers; where the constructor derives the value on purpose, annotate the lens `@SuppressWarnings("shorter-constructor")` | [#1291](https://github.com/higher-kinded-j/higher-kinded-j/issues/1291) |
 | Mapping | In Gradle's incremental build, a spec whose domain or wire type, merge source or target, or the signature of a method its `Impl` inherits names a type another processor writes, which built before without its `Impl` | Build from clean, declare that type in source, or have its processor write it in a source set of its own | [#1793](https://github.com/higher-kinded-j/higher-kinded-j/issues/1793) |
 | Optics | An exhaustive `switch` over an `Edit` or a `FallibleEdit` that names `Edit.Infallible` and has no case for `Change` | Add a case for `Change`, the edit `Edits.diff` makes, or match `Edit` itself | [#815](https://github.com/higher-kinded-j/higher-kinded-j/issues/815) |
@@ -109010,7 +109013,7 @@ The quickest start needs nothing installed: open the repository in a [GitHub Cod
 
 To set up your own machine instead:
 
-* You need a Java Development Kit (JDK), version **25**. The build uses preview features, which tie it to that release.
+* You need a Java Development Kit (JDK), version **25**. The library compiles for Java 25 with no preview features, but one module, `hkj-structured-jdk25`, uses JDK 25's, so the build runs on that release.
 * This project uses Gradle. You can use the included Gradle Wrapper (`gradlew`) to build and test.
     * Build the project: `./gradlew build`
     * Run tests: `./gradlew test`
@@ -109028,6 +109031,7 @@ The project is organised into several modules:
 * **hkj-checker** -- Javac compiler plugin that explains rejected Path chain steps and reports mistakes javac accepts
 * **hkj-bom** -- Bill of Materials that aligns the versions of the core library, `hkj-test` and the Spring starter
 * **hkj-test** -- AssertJ assertion helpers for HKJ types (test-scope dependency)
+* **hkj-structured-jdk25** -- Opt-in: runs `Par` and `Scope` on JDK 25's preview `StructuredTaskScope`; the one module built with `--enable-preview`
 * **plugins/hkj-gradle-plugin** -- Gradle plugin for one-line project setup
 * **plugins/hkj-maven-plugin** -- Maven plugin for automated build configuration
 * **hkj-spring** -- Spring Boot integration (autoconfigure, starter, example)
