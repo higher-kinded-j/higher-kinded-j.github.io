@@ -2540,7 +2540,7 @@ IOPath<String> resilient = Path.io(() -> callFlakyService())
 
 `retryOn` matches the class thrown, not its cause. A `Path.io` supplier cannot throw a checked `IOException`, so name the unchecked exception your client throws, here `UncheckedIOException`. `retry(maxAttempts, initialDelay)` is shorthand for `withRetry` with exponential backoff and jitter from that delay, retrying every exception but an open circuit's rejection. Use one retry per chain: two nest, and their attempts multiply.
 
-`IOPath` has no typed error channel, so failures surface on the failure channel: `withTimeout` fails with a `CompletionException` wrapping the `TimeoutException` (the same surfacing as `CompletableFuturePath.withTimeout`), a circuit breaker that turns the call away throws `CircuitOpenException`, and a full bulkhead throws `BulkheadFullException`. When the time runs out, the computation is interrupted, and the path fails once it has stopped; to fail on time whether or not it can stop, put `detachOnCancel()` before `withTimeout`, as [VTaskPath](path_vtask.md#timeouts) explains. An interrupt of the caller reaches it too, and surfaces as a `VTaskExecutionException` wrapping the `InterruptedException`, with the interrupt status set. To land a timeout or rejection as a typed `Left` instead, use the static `EitherPath` combinators (`EitherPath.withTimeout(step, duration, onTimeout)` and friends).
+`IOPath` has no typed error channel, so failures surface on the failure channel: `withTimeout` fails with a `CompletionException` wrapping the `TimeoutException` (the same surfacing as `CompletableFuturePath.withTimeout`), a circuit breaker that turns the call away throws `CircuitOpenException`, and a full bulkhead throws `BulkheadFullException`. When the time runs out, the computation is interrupted, and the path fails once it has stopped; to fail on time whether or not it can stop, put `detachOnCancel()` before `withTimeout`, as [VTaskPath](path_vtask.md#timeouts) explains. An interrupt of the caller reaches it too, and surfaces as a `VTaskExecutionException` wrapping the `InterruptedException`, with the interrupt status set. `handleError`, `handleErrorWith`, `catching` and `asMaybe` let it through, as [An interrupt is a stop](../monads/vtask_monad.md#an-interrupt-is-a-stop) explains. To land a timeout or rejection as a typed `Left` instead, use the static `EitherPath` combinators (`EitherPath.withTimeout(step, duration, onTimeout)` and friends).
 
 See [Resilience Patterns](../resilience/ch_intro.md) for the per-carrier availability table, and [Patterns and Recipes](patterns.md) for more recipes.
 
@@ -2759,7 +2759,8 @@ maintaining functional error handling throughout your codebase. Use `unsafeRun()
 at system boundaries where you need to interact with exception-based APIs.
 
 `runSafe()`, `catching` and `handleError` see the exception the task threw,
-a checked one included. Only `unsafeRun()`, which cannot throw a checked
+a checked one included. An interrupt passes `catching` and `handleError`
+without reaching their function. Only `unsafeRun()`, which cannot throw a checked
 exception, wraps one in `VTaskExecutionException`.
 ~~~
 
@@ -2779,6 +2780,8 @@ VTaskPath<Config> withDefault = loadConfig
 VTaskPath<Config> withFallback = loadConfig
     .handleErrorWith(error -> Path.vtask(() -> loadFallbackConfig()));
 ```
+
+Neither sees an interrupt, so a cancelled request stays cancelled, as [An interrupt is a stop](../monads/vtask_monad.md#an-interrupt-is-a-stop) explains.
 
 ### Fallback Chains
 
@@ -3010,6 +3013,8 @@ VTaskPath<Dashboard> loadDashboard(UserId userId) {
 // Usage
 Try<Dashboard> dashboard = loadDashboard(userId).runSafe();
 ```
+
+`handleError` gives the empty dashboard when the five seconds run out or a service fails. When the thread running it is interrupted, as when a request is cancelled, the interrupt passes through `handleError`, and `runSafe()` gives a `Failure` holding the `InterruptedException`.
 
 ---
 
@@ -8921,7 +8926,7 @@ ErrorContext<IOKind.Witness, ApiError, User> user = ErrorContext.io(
 );
 ```
 
-The computation is *deferred*; nothing executes until you call `runIO()`. Exceptions thrown during execution are caught and converted to the error type.
+The computation is *deferred*; nothing executes until you call `runIO()`. Exceptions thrown during execution are caught and converted to the error type. An interrupt passes through, as [An interrupt is a stop](../monads/vtask_monad.md#an-interrupt-is-a-stop) explains.
 
 ### From Either-Returning Computations
 
@@ -14884,7 +14889,7 @@ try {
 }
 ```
 
-An interrupt ends the retry early, whatever the policy's predicate. An attempt that throws `InterruptedException` is not run again, and the exception reaches you as thrown, as it would with no retry. A thread interrupted before the next attempt stops the retry too: the interrupt status is set, and `RetryExhaustedException` is thrown with the last attempt's exception as its cause. So does an attempt whose exception holds an `InterruptedException` among its causes, though the attempt cleared the interrupt status: the status is set again. So a [`Scope`](../monads/vtask_scope.md) that cancels a retried task does not wait for further attempts. After an interrupt a recovery task does not start, since a cancelled retry starts no new work. A fallback, or a `bracketOutcome` `onDefect` that maps `InterruptedException`, can check `Thread.currentThread().isInterrupted()` to tell this cancellation from exhaustion.
+An interrupt ends the retry early, whatever the policy's predicate. An attempt that throws an `InterruptedException`, bare or as `VTask.run()` wraps it in a `VTaskExecutionException`, is not run again, and the exception reaches you as thrown, as it would with no retry. A thread interrupted before the next attempt stops the retry too: the interrupt status is set, and `RetryExhaustedException` is thrown with the last attempt's exception as its cause. So does an attempt whose exception, of another kind, holds an `InterruptedException` among its causes, though the attempt cleared the interrupt status: the status is set again. So a [`Scope`](../monads/vtask_scope.md) that cancels a retried task does not wait for further attempts. After an interrupt a recovery task does not start, since a cancelled retry starts no new work. A fallback, or a `bracketOutcome` `onDefect` that maps `InterruptedException`, can check `Thread.currentThread().isInterrupted()` to tell this cancellation from exhaustion.
 
 ### When a timeout stops a retry {#timeout-during-back-off}
 
@@ -15861,7 +15866,7 @@ VTask<Response> resilientCall = Resilience.<Response>builder(
 Response response = resilientCall.run();
 ```
 
-The builder methods can be called in any order; patterns are always applied in the correct sequence. The fallback runs for any failure but an `InterruptedException`, which passes through. Without `withTimeout`, a bulkhead wait, or a retry that an interrupt stops between attempts, throws its own exception with the interrupt status set, and the fallback runs for that.
+The builder methods can be called in any order; patterns are always applied in the correct sequence. The fallback runs for any failure but an [interrupt](../monads/vtask_monad.md#an-interrupt-is-a-stop), which passes through. Without `withTimeout`, a bulkhead wait, or a retry that an interrupt stops between attempts, throws its own exception with the interrupt status set, and the fallback runs for that.
 
 ~~~admonish tip title="Why this matters"
 A misordered chain is silent: hand-wired resilience with the breaker accidentally outside the retry compiles, runs, and even works in tests, then misreports service health in production, where one logical failure counts once instead of once per attempt. `ResilienceBuilder` makes that accident unrepresentable: whatever order you call its methods in, the layers land with the timeout outermost and the breaker innermost. The principle is the same as the mapper's [truthful tiers](../mapping/tiers.md): make the accidental composition unrepresentable, and name the deliberate one.

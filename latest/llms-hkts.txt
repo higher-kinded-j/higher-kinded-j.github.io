@@ -2103,7 +2103,7 @@ The call is the same each time, and the error is the instance's: a `String` for 
 | [`Try`](../monads/try_monad.md) | `Throwable` | `Failure(e)` | On a `Failure`. An exception the handler throws becomes a `Failure` too |
 | `Maybe`, `Optional` | `Unit` | `Nothing`, or an empty `Optional` | On `Nothing` or an empty `Optional`, with `Unit.INSTANCE` |
 | `CompletableFuture` | `Throwable` | A future that has failed with `e` | When the future fails, with the cause unwrapped from any `CompletionException` |
-| `VTask` | `Throwable` | A task that fails with `e` when it runs | When the task fails, as it runs |
+| `VTask` | `Throwable` | A task that fails with `e` when it runs | When the task fails, as it runs, except on an [interrupt](../monads/vtask_monad.md#an-interrupt-is-a-stop), which passes through |
 
 `IO`, `List`, `Writer`, `State` and `Reader` have no `MonadError`. An `IO` that fails throws its exception when it runs, and an `IOPath` recovers with its own `handleError`.
 
@@ -2176,7 +2176,7 @@ The two shortcuts treat `null` differently, as [What the shortcuts do with null]
 A `MonadError` keeps the three [monad laws](monad.md#three-laws), and three more that tie raising to handling. Together they say that a handler sees exactly the error raised and never a success, and that no step runs on an error.
 
 ~~~admonish note title="Laws"
-- **Handling a raised error is the handler.** `handleErrorWith(raiseError(e), handler)` equals `handler.apply(e)`.
+- **Handling a raised error is the handler.** `handleErrorWith(raiseError(e), handler)` equals `handler.apply(e)`. For `VTask`, this holds for every error but an interrupt.
 - **A success is never handled.** `handleErrorWith(of(a), handler)` equals `of(a)`.
 - **A raised error skips every step.** `flatMap(f, raiseError(e))` equals `raiseError(e)`.
 
@@ -9768,6 +9768,34 @@ On a failure, a `VTask`'s `runSafe()` holds the exception the task threw, a chec
 
 `run()` throws an unchecked exception as it is. It declares no checked exception, so it wraps a checked one in a `VTaskExecutionException`, whose `getCause()` gives the original. The future from `runAsync()` fails with the task's exception: `join()` throws it wrapped in a `CompletionException`, and `get()` in an `ExecutionException`.
 
+### An interrupt is a stop {#an-interrupt-is-a-stop}
+
+An interrupt is a stop, not a failure. A recovery lets it through, so a cancelled task stays cancelled rather than becoming a recovery value. An interrupt here is an `InterruptedException`, bare or as `run()` wraps it in a `VTaskExecutionException`. These are the recoveries that let one through:
+
+| Type | Recoveries |
+|---|---|
+| `VTask` | `recover`, `recoverWith`, `mapError`, and the `VTaskMonad` instance's `handleErrorWith` |
+| `VTaskPath` | `handleError`, `handleErrorWith`, `mapError`, `catching`, `asMaybe` |
+| `IOPath` | `handleError`, `handleErrorWith`, `catching`, `asMaybe`, which pass a bare one on as `run()` reports it |
+| `VTaskContext` | `recover`, `recoverWith`, `orElse`, `runOrElse`, `runOrElseGet` |
+| `ErrorContext` | The error mapper of `ErrorContext.io` |
+| `Context` | `recover`, `recoverWith`, `mapError`, `toMaybe` |
+| `Scope` | `joinMaybe` |
+| `ResilienceBuilder` | `withFallback` |
+
+Any other exception is a failure, even one a cancellation caused, and a recovery runs for it:
+
+| Failure | Where it comes from |
+|---|---|
+| An exception of your own, or a library's, with the `InterruptedException` as its cause | Code that catches the interrupt and throws something else |
+| `RetryExhaustedException` | A retry that an interrupt stopped between attempts |
+| `BulkheadFullException` | A bulkhead wait that an interrupt cut short |
+| `TimeoutException` | A timeout that ran out, so `task.timeout(d).recover(e -> fallback)` gives the fallback |
+
+To stop a task from code that catches the interrupt, throw the `InterruptedException` itself. A `Supplier`, such as the one `Path.io` takes, cannot throw it: call `Thread.currentThread().interrupt()`, then throw `new VTaskExecutionException(e)`.
+
+`runSafe()`, a path's `asTry()`, and `Scope`'s `joinSafe()` and `joinEither()` hold an interrupt as a value. For cleanup that must run on a cancellation too, use a [`Resource`](vtask_resource.md) or a path's `guarantee`, not a recovery.
+
 ## Running tasks at the same time {#parallel-composition-with-par}
 
 `Par` runs tasks at the same time, each on a virtual thread of its own, and waits for them all. `map2` and `zip` join two tasks, and `all` a list of them. `traverse` runs the task a function gives for each item of a list. `race` keeps the first task to succeed and cancels the rest. `Par.all` is close to `ExecutorService.invokeAll`, and `race` to `invokeAny`. What `Par` adds is that when one task fails, `map2`, `zip`, `all` and `traverse` cancel the others and fail with its exception. `parZipWith` on a `VTaskPath` runs its two tasks through `Par.map2`. These are the extra imports:
@@ -9826,7 +9854,7 @@ The factories and functions of every lazy type follow the same rule: `IO`, `VStr
 | `VTask.of(callable)`, `delay(supplier)`, `exec(runnable)` | Describe work; nothing runs until the task does |
 | `VTask.succeed(value)`, `VTask.fail(exception)` | Give a task that has already succeeded or failed |
 | `map(f)`, `flatMap(f)`, `via(f)`, `then(next)` | Build a new task, running nothing |
-| `recover(f)`, `recoverWith(f)`, `mapError(f)` | Give a value or another task in place of a failure, or change the exception |
+| `recover(f)`, `recoverWith(f)`, `mapError(f)` | Give a value or another task in place of a failure, or change the exception; an interrupt passes through |
 | `timeout(duration)` | Runs the task on the calling thread; if it has not finished in time, interrupts it and fails with a `TimeoutException` once it has stopped |
 | `run()`, `runSafe()` | Run the task on the calling thread, throwing its failure or holding it in a `Try` |
 | `runAsync()` | Starts the task on a new virtual thread, and returns a `CompletableFuture` |
@@ -9860,7 +9888,7 @@ import org.higherkindedj.hkt.vtask.VTaskKind;
     // 1.15
 ```
 
-The handler receives the exception the task threw. This one ignores it and gives a constant, which the instance's [`recover`](../functional/monad_error.md#constant-fallbacks-recover-and-recoverwith) says directly, given the widened task and `CACHED_RATE`. Those instance-level forms take the `Kind` first. The fluent `recover` on a `VTask` takes a function of the exception.
+The handler receives the exception the task threw, except an [interrupt](#an-interrupt-is-a-stop), which passes it by. This one ignores it and gives a constant, which the instance's [`recover`](../functional/monad_error.md#constant-fallbacks-recover-and-recoverwith) says directly, given the widened task and `CACHED_RATE`. Those instance-level forms take the `Kind` first. The fluent `recover` on a `VTask` takes a function of the exception.
 
 The instance's `ap`, and `map2` to `map5`, run their tasks one after another, so a failure in the first stops the second from running; `Par` runs tasks at the same time. Widening allocates nothing: `VTask` implements `VTaskKind` itself, so `widen` checks for `null` and returns the same object.
 
@@ -10050,7 +10078,7 @@ Both shortfalls are reported at once. Each scope calls `mapper` on the thread th
 
 ## Holding the result as a value {#holding-the-result-as-a-value}
 
-`join()` gives a task that fails when the scope does. `joinSafe()`, `joinEither()` and `joinMaybe()` give one that always succeeds, holding the failure as a `Try`, an `Either` with the exception on the left, or a `Maybe` that is `Nothing`. Use them to handle a failure inside the pipeline, rather than where the task is run. These are the extra imports:
+`join()` gives a task that fails when the scope does. `joinSafe()`, `joinEither()` and `joinMaybe()` give one that succeeds, holding the failure as a `Try`, an `Either` with the exception on the left, or a `Maybe` that is `Nothing`. `joinSafe()` and `joinEither()` hold an interrupt too, and set the thread's interrupt status again. `joinMaybe()` lets one through, since `Nothing` would hide it, as [An interrupt is a stop](vtask_monad.md#an-interrupt-is-a-stop) explains. Use them to handle a failure inside the pipeline, rather than where the task is run. These are the extra imports:
 
 <!-- verify -->
 ```java
@@ -10770,7 +10798,7 @@ import org.higherkindedj.hkt.trymonad.Try;
     // Success(Leeds)
 ```
 
-To keep a failure as well, as for a lookup that fails the same way every time, memoise a task that gives it as a value. Let a cancellation through, so that a cancelled run is still handed over rather than kept. A cancellation shows as an `InterruptedException`, one the task wrapped in an exception of its own, or any failure while the thread is interrupted:
+To keep a failure as well, as for a lookup that fails the same way every time, memoise a task that gives it as a value. Let a cancellation through, so that a cancelled run is handed over rather than kept. `recoverWith` lets an [interrupt](vtask_monad.md#an-interrupt-is-a-stop) itself through, so the recipe catches the other forms a cancellation takes: an interrupt the task wrapped in an exception of its own, or any failure while the thread is interrupted:
 
 ```java
     AtomicInteger asked = new AtomicInteger();
@@ -10785,8 +10813,7 @@ To keep a failure as well, as for a lookup that fails the same way every time, m
         down.map(Try::success)
             .recoverWith(
                 e ->
-                    e instanceof InterruptedException
-                            || e.getCause() instanceof InterruptedException
+                    e.getCause() instanceof InterruptedException
                             || Thread.currentThread().isInterrupted()
                         ? VTask.fail(e)
                         : VTask.succeed(Try.failure(e)));
@@ -11182,7 +11209,7 @@ The pulls run on the thread that runs the terminal operation's task. `runAsync()
     // [true]
 ```
 
-A terminal operation stops at an interrupt. Before it starts and between pulls, it checks the thread's interrupt status. Once that is set, it fails with an `InterruptedException` and closes what it has read, so the finalisers there run. That lets a [timeout](../effect/path_vtask.md#timeouts) stop `drain()` on an endless stream, even one whose pulls never block. The `TimeoutException` arrives once the stream is closed. A run on a thread that is already interrupted fails before its first pull, and closes nothing, since it has read nothing. An interrupt is a stop, not a failure, so `recover`, `recoverWith`, `mapError` and `onError` let it through. To give a value when a run is stopped, recover outside what stops it, as in `toList().timeout(d).recover(e -> List.of())`. A `recover` inside the timeout gives a value the timeout discards.
+A terminal operation stops at an interrupt. Before it starts and between pulls, it checks the thread's interrupt status. Once that is set, it fails with an `InterruptedException` and closes what it has read, so the finalisers there run. That lets a [timeout](../effect/path_vtask.md#timeouts) stop `drain()` on an endless stream, even one whose pulls never block. The `TimeoutException` arrives once the stream is closed. A run on a thread that is already interrupted fails before its first pull, and closes nothing, since it has read nothing. An [interrupt is a stop, not a failure](vtask_monad.md#an-interrupt-is-a-stop), so `recover`, `recoverWith`, `mapError` and `onError` let it through. To give a value when a run is stopped, recover outside what stops it, as in `toList().timeout(d).recover(e -> List.of())`. A `recover` inside the timeout does not run.
 
 `VStreamPar` runs the tasks for several elements at the same time, each on a virtual thread, as [Parallel Operations](vstream_parallel.md) shows.
 
@@ -13071,7 +13098,7 @@ Reading a key that is not bound fails. `run` throws the `NoSuchElementException`
     String withDefault = Context.ask(RequestContext.TRACE_ID).recover(error -> "no trace").run();
 ```
 
-`withDefault` is `"no trace"`. `toMaybe()` runs the context at once and gives `Nothing` for any failure. A key bound to `null` fails too: `ask` fails with a `NullPointerException` when it runs. Read a key that may hold `null` with `asks(key, Maybe::fromNullable)`, which gives [`Maybe`](maybe_monad.md)'s `Nothing` for it. `RequestContext.getTraceIdOrDefault(fallback)` reads the trace id directly, with a fallback.
+`withDefault` is `"no trace"`. `toMaybe()` runs the context at once and gives `Nothing` for any failure but an [interrupt](vtask_monad.md#an-interrupt-is-a-stop), which it throws. A key bound to `null` fails too: `ask` fails with a `NullPointerException` when it runs. Read a key that may hold `null` with `asks(key, Maybe::fromNullable)`, which gives [`Maybe`](maybe_monad.md)'s `Nothing` for it. `RequestContext.getTraceIdOrDefault(fallback)` reads the trace id directly, with a fallback.
 
 ## Pre-built keys {#pre-built-keys}
 
@@ -13096,10 +13123,10 @@ The library defines the keys a request usually carries, in two classes:
 | `Context.succeed(value)`, `fail(error)` | Give `value`, or fail with `error`, reading nothing |
 | `Context.map2(a, b, f)`, `map3(a, b, c, f)` | Combine contexts over one key type |
 | `map(f)`, `flatMap(f)` | Change the result, or run a next step that reads the same key type |
-| `recover(f)`, `recoverWith(f)`, `mapError(f)` | Replace a failure with a value or another context, or change the failure |
+| `recover(f)`, `recoverWith(f)`, `mapError(f)` | Replace a failure with a value or another context, or change the failure; an interrupt passes through |
 | `run()` | Reads the bindings of the current thread and gives the result, or throws |
 | `toVTask()` | Gives a `VTask` that runs the context on the thread that runs it |
-| `toMaybe()` | Runs the context at once, and gives `Nothing` for any failure |
+| `toMaybe()` | Runs the context at once, and gives `Nothing` for any failure but an interrupt, which it throws |
 | `asUnit()` | Keeps the computation and replaces the result with `Unit` |
 
 ## Working with Kind {#working-with-kind}
