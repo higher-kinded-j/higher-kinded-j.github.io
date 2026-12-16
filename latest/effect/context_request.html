@@ -75,7 +75,7 @@
         <script src="../toc.js"></script>
     
 <link rel="canonical" href="https://higher-kinded-j.github.io/latest/effect/context_request.html">
-<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "RequestContext", "url": "https://higher-kinded-j.github.io/latest/effect/context_request.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/effect/context_request.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "Defining and using standard request context values; Propagating trace IDs through concurrent operations; Integrating with MDC for structured logging.", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "Effect Path API", "error handling", "typed errors", "railway-oriented programming", "EitherPath", "MaybePath", "TryPath", "ValidationPath", "IOPath", "VTaskPath", "ForPath"], "articleSection": "Effect Path API", "dateModified": "2026-12-15"}</script>
+<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "RequestContext", "url": "https://higher-kinded-j.github.io/latest/effect/context_request.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/effect/context_request.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "Defining and using standard request context values; Propagating trace IDs through concurrent operations; Integrating with MDC for structured logging.", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "Effect Path API", "error handling", "typed errors", "railway-oriented programming", "EitherPath", "MaybePath", "TryPath", "ValidationPath", "IOPath", "VTaskPath", "ForPath"], "articleSection": "Effect Path API", "dateModified": "2026-12-16"}</script>
 <link rel="alternate" type="text/markdown" href="https://higher-kinded-j.github.io/latest/effect/context_request.md">
 </head>
     <body>
@@ -1045,27 +1045,21 @@ void callLegacyService() throws Exception {
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <h3 id="a-controller-that-returns-a-path"><a class="header" href="#a-controller-that-returns-a-path">A controller that returns a path</a></h3>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Spring runs a controller method on the request's thread, so the method sees what <a href="context_security.html#establishing-security-context">a servlet filter</a> bound. When the method returns a <code>VTaskPath</code> or a <code>VStreamPath</code>, the <a href="../spring/spring_boot_integration.html">Spring Boot starter</a> runs it on a thread of its own, where nothing is bound. No step of the path sees the request there, and nor does a timeout or a fork inside it.</p>
-<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Read the keys in the method, and bind them again around the run of the whole path:</p>
+<p>Spring runs a controller method on the request's thread, so the method sees what <a href="context_security.html#establishing-security-context">a servlet filter</a> bound. When the method returns a <code>VTaskPath</code> or a <code>VStreamPath</code>, the <a href="../spring/spring_boot_integration.html#the-requests-context">Spring Boot starter</a> runs it on a thread of its own, and carries the registered keys onto that thread. So the path reads the request's trace id there:</p>
 <!-- verify -->
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <pre><code class="language-java">@GetMapping("/orders/{id}")
 VTaskPath&lt;Order&gt; order(@PathVariable String id) {
-    // The method runs on the request's thread, where the filter's binding is in place
-    String traceId = RequestContext.TRACE_ID.get();
-    VTaskPath&lt;Order&gt; order = orderService.find(id);
-
-    // Every step of the path runs inside this binding
-    return Path.vtaskPath(() -&gt; ScopedValue
-        .where(RequestContext.TRACE_ID, traceId)
-        .call(order.run()::execute));
+    // The steps of find read the trace id the filter bound
+    return orderService.find(id);
 }
 </code></pre>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Build the whole path before you wrap it. A <code>map</code> or a <code>zipWith</code> chained onto the path this method returns runs outside the binding.</p>
+<p><a href="../monads/context_scoped.html#a-key-of-your-own">Register a key of your own</a>, and the starter carries it too. It carries no plain <code>ThreadLocal</code>, so the logging MDC is empty in the path. <a href="#bridging-to-slf4j-mdc">Bridging to SLF4J MDC</a> shows how to fill it from the keys inside a step.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>The starter runs a returned <code>IOPath</code> on the request's thread, where every binding and <code>ThreadLocal</code> is in place.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
-<p>The starter runs a returned <code>IOPath</code> on the request's thread, so only its <code>detachOnCancel</code> and its parallel operators lose the request. For a task you detach with <code>detachOnCancel</code>, read the key before you detach it and bind it again inside it, as <a href="../monads/context_scoped.html#onto-a-thread-that-sees-none">Onto a thread that sees none</a> shows.</p>
+<p>An operator in the last row of the table still loses the request inside a returned path, and so do a <code>VStreamPath</code>'s <code>parEvalMapUnordered</code> and a <code>VStreamPar.merge</code>. Read the key in an earlier step, then bind it again in the work you give the operator, as <a href="../monads/context_scoped.html#onto-a-thread-that-sees-none">Onto a thread that sees none</a> shows.</p>
 <hr />
 <h2 id="summary"><a class="header" href="#summary">Summary</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>ScopedValue</th><th>Purpose</th><th>Typical Source</th></tr></thead><tbody>

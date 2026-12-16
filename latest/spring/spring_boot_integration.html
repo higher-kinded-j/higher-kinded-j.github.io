@@ -75,7 +75,7 @@
         <script src="../toc.js"></script>
     
 <link rel="canonical" href="https://higher-kinded-j.github.io/latest/spring/spring_boot_integration.html">
-<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Spring Boot Integration", "url": "https://higher-kinded-j.github.io/latest/spring/spring_boot_integration.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/spring/spring_boot_integration.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "How to use Either, Validated, Maybe, Try, IO, CompletableFuture, VTask, VStream, EitherOrBoth, and Free as Spring controller return types (via their Path…", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "Spring Boot", "REST controllers", "HTTP status mapping", "422 Unprocessable Content", "@HkjHttpClient", "declarative HTTP clients", "Jackson"], "articleSection": "Spring Integration", "dateModified": "2026-12-12"}</script>
+<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Spring Boot Integration", "url": "https://higher-kinded-j.github.io/latest/spring/spring_boot_integration.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/spring/spring_boot_integration.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "How to use Either, Validated, Maybe, Try, IO, CompletableFuture, VTask, VStream, EitherOrBoth, and Free as Spring controller return types (via their Path…", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "Spring Boot", "REST controllers", "HTTP status mapping", "422 Unprocessable Content", "@HkjHttpClient", "declarative HTTP clients", "Jackson"], "articleSection": "Spring Integration", "dateModified": "2026-12-16"}</script>
 <link rel="alternate" type="text/markdown" href="https://higher-kinded-j.github.io/latest/spring/spring_boot_integration.md">
 </head>
     <body>
@@ -780,11 +780,12 @@ public VTaskPath&lt;User&gt; getUser(@PathVariable String id) {
     // No thread pool configuration needed
 }
 </code></pre>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJydW5zIiwgInRoZSIsICJ0YXNrIiwgImFuZCIsICJjYXJyaWVzIiwgInRoZSIsICJyZXF1ZXN0J3MiLCAiY29udGV4dF0oI3RoZS1yZXF1ZXN0cy1jb250ZXh0IiwgIm9udG8iLCAiaXQiXQ==" data-since="v0.6.0"></div>
 <p><strong>Response Handling:</strong>
 The framework uses Spring's <code>DeferredResult</code>:</p>
 <ol>
 <li>Controller returns <code>VTaskPath</code></li>
-<li>Framework calls <code>VTask.runAsync()</code> on a virtual thread</li>
+<li>Framework runs the task on a virtual thread, and carries <a href="#the-requests-context">the request's context</a> onto it</li>
 <li>Result is wrapped in <code>DeferredResult</code> with configurable timeout</li>
 <li>When complete, result is converted to HTTP 200 with JSON body</li>
 <li>On failure, returns configured error status (default: 500)</li>
@@ -818,6 +819,30 @@ public VTaskPath&lt;EnrichedUser&gt; getEnrichedUser(@PathVariable String id) {
 <li>Structured concurrency via <code>Scope</code> replaces <code>CompletableFuture.allOf()</code> with cancellation awareness</li>
 <li>Simpler imperative code style: blocking is free on virtual threads</li>
 </ul>
+<div class="hkj-ct-mark" data-kind="new" data-run="start" data-since="v0.6.0"></div>
+<h4 id="the-requests-context"><a class="header" href="#the-requests-context">The Request's Context</a></h4>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>The path runs on a thread of its own, and the starter carries the request's registered <code>ScopedValue</code> keys onto it. Bind a key in a servlet filter, as <a href="../effect/context_security.html#establishing-security-context">Establishing Security Context</a> does, and the path's steps read it:</p>
+<!-- verify -->
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<pre><code class="language-java">@GetMapping("/users/{id}/profile")
+public VTaskPath&lt;Profile&gt; getProfile(@PathVariable String id) {
+    return Path.vtask(() -&gt; {
+        // Not the request's thread, but the filter's trace id is here
+        log.info("[{}] fetching profile {}", RequestContext.TRACE_ID.orElse("no trace"), id);
+        return fetchProfile(id);
+    });
+}
+</code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<ul>
+<li><strong>Who reads them:</strong> every step, the work under a timeout, each task <code>Par</code> or <code>Scope</code> forks, and code that runs while the response is written, such as a serialiser.</li>
+<li><strong>What loses them again:</strong> work that an operator puts on a thread of its own, as <code>detachOnCancel</code> and a stream's <code>parEvalMapUnordered</code> do. <a href="../monads/context_scoped.html#which-threads-see-a-binding">Which threads see a binding</a> lists these operators.</li>
+<li><strong>Which keys cross:</strong> the library's <a href="../effect/context_request.html"><code>RequestContext</code></a> and <a href="../effect/context_security.html"><code>SecurityContext</code></a> register theirs. <a href="../monads/context_scoped.html#a-key-of-your-own">Register a key of your own</a> to carry it too. An unregistered key reads as unbound in the path, and the <a href="../tooling/preview_engine.html"><code>hkj-structured-jdk25</code> module</a> does not change that.</li>
+<li><strong>What does not cross:</strong> a plain <code>ThreadLocal</code>, such as the logging MDC and, by default, Spring Security's <code>SecurityContextHolder</code>. Read what you need from one in the controller method, before you build the path. A lambda you give the path runs on the path's thread.</li>
+</ul>
+<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+<p>The starter runs a returned <code>IOPath</code> or <code>FreePath</code> on the request's thread, so it sees every binding and every <code>ThreadLocal</code>. It carries nothing to a <code>CompletableFuturePath</code>, whose work starts before the method returns.</p>
 <hr />
 <h3 id="vstreampath-sse-streaming"><a class="header" href="#vstreampath-sse-streaming">5. VStreamPath: SSE Streaming on Virtual Threads</a></h3>
 <p><code>VStreamPath&lt;A&gt;</code> enables Server-Sent Events (SSE) streaming backed by virtual threads. No WebFlux or Reactor dependency required.</p>
@@ -829,10 +854,11 @@ public VStreamPath&lt;User&gt; streamUsers() {
     // Each element emitted as an SSE data: event with JSON payload
 }
 </code></pre>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJhbmQiLCAiY2FycmllcyIsICJ0aGUiLCAicmVxdWVzdCdzIiwgImNvbnRleHRdKCN0aGUtcmVxdWVzdHMtY29udGV4dCIsICJvbnRvIiwgIml0Il0=" data-since="v0.6.0"></div>
 <p><strong>Response Handling:</strong></p>
 <ol>
 <li>Controller returns <code>VStreamPath</code></li>
-<li>Framework starts a virtual thread to consume the stream</li>
+<li>Framework starts a virtual thread to consume the stream, and carries <a href="#the-requests-context">the request's context</a> onto it</li>
 <li>Each element is written as an SSE <code>data:</code> event with JSON payload</li>
 <li>A completion event is sent when the stream ends</li>
 <li>On error, an SSE error event is sent</li>

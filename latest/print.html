@@ -14646,27 +14646,21 @@ void callLegacyService() throws Exception {
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <h3 id="a-controller-that-returns-a-path"><a class="header" href="#a-controller-that-returns-a-path">A controller that returns a path</a></h3>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Spring runs a controller method on the request's thread, so the method sees what <a href="effect/context_security.html#establishing-security-context">a servlet filter</a> bound. When the method returns a <code>VTaskPath</code> or a <code>VStreamPath</code>, the <a href="effect/../spring/spring_boot_integration.html">Spring Boot starter</a> runs it on a thread of its own, where nothing is bound. No step of the path sees the request there, and nor does a timeout or a fork inside it.</p>
-<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Read the keys in the method, and bind them again around the run of the whole path:</p>
+<p>Spring runs a controller method on the request's thread, so the method sees what <a href="effect/context_security.html#establishing-security-context">a servlet filter</a> bound. When the method returns a <code>VTaskPath</code> or a <code>VStreamPath</code>, the <a href="effect/../spring/spring_boot_integration.html#the-requests-context">Spring Boot starter</a> runs it on a thread of its own, and carries the registered keys onto that thread. So the path reads the request's trace id there:</p>
 <!-- verify -->
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <pre><code class="language-java">@GetMapping("/orders/{id}")
 VTaskPath&lt;Order&gt; order(@PathVariable String id) {
-    // The method runs on the request's thread, where the filter's binding is in place
-    String traceId = RequestContext.TRACE_ID.get();
-    VTaskPath&lt;Order&gt; order = orderService.find(id);
-
-    // Every step of the path runs inside this binding
-    return Path.vtaskPath(() -&gt; ScopedValue
-        .where(RequestContext.TRACE_ID, traceId)
-        .call(order.run()::execute));
+    // The steps of find read the trace id the filter bound
+    return orderService.find(id);
 }
 </code></pre>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Build the whole path before you wrap it. A <code>map</code> or a <code>zipWith</code> chained onto the path this method returns runs outside the binding.</p>
+<p><a href="effect/../monads/context_scoped.html#a-key-of-your-own">Register a key of your own</a>, and the starter carries it too. It carries no plain <code>ThreadLocal</code>, so the logging MDC is empty in the path. <a href="effect/context_request.html#bridging-to-slf4j-mdc">Bridging to SLF4J MDC</a> shows how to fill it from the keys inside a step.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>The starter runs a returned <code>IOPath</code> on the request's thread, where every binding and <code>ThreadLocal</code> is in place.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
-<p>The starter runs a returned <code>IOPath</code> on the request's thread, so only its <code>detachOnCancel</code> and its parallel operators lose the request. For a task you detach with <code>detachOnCancel</code>, read the key before you detach it and bind it again inside it, as <a href="effect/../monads/context_scoped.html#onto-a-thread-that-sees-none">Onto a thread that sees none</a> shows.</p>
+<p>An operator in the last row of the table still loses the request inside a returned path, and so do a <code>VStreamPath</code>'s <code>parEvalMapUnordered</code> and a <code>VStreamPar.merge</code>. Read the key in an earlier step, then bind it again in the work you give the operator, as <a href="effect/../monads/context_scoped.html#onto-a-thread-that-sees-none">Onto a thread that sees none</a> shows.</p>
 <hr />
 <h2 id="summary-9"><a class="header" href="#summary-9">Summary</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>ScopedValue</th><th>Purpose</th><th>Typical Source</th></tr></thead><tbody>
@@ -15210,7 +15204,7 @@ VTask&lt;ValidationResult&gt; validatePaymentMethod(Order order) {
 └──────────────────────────────────────────────────────────────────────┘
 </code></pre>
 <div class="hkj-ct-mark" data-kind="new" data-run="start" data-since="v0.6.0"></div>
-<p>On an <code>IOPath</code>, a <code>VTaskPath</code> or a <code>VResultPath</code>, a retry, a bulkhead, a timeout and a circuit breaker run their work on the thread that runs the path, so they see its user too.</p>
+<p>On an <code>IOPath</code>, a <code>VTaskPath</code> or a <code>VResultPath</code>, a retry, a bulkhead, a timeout and a circuit breaker run their work on the thread that runs the path, so they see its user too. When a controller returns a <code>VTaskPath</code> or a <code>VStreamPath</code>, the Spring Boot starter runs it on another thread and <a href="effect/context_request.html#a-controller-that-returns-a-path">carries the user onto it</a>.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
 <div id="admonition-threads-that-see-no-user" class="admonition admonish-warning" role="note" aria-labelledby="admonition-threads-that-see-no-user-title">
 <div class="admonition-title">
@@ -15220,7 +15214,7 @@ VTask&lt;ValidationResult&gt; validatePaymentMethod(Order order) {
 <a class="admonition-anchor-link" href="effect/context_security.html#admonition-threads-that-see-no-user"></a>
 </div>
 <div>
-<p><code>runAsync</code>, <code>detachOnCancel</code> and an <code>IOPath</code>'s parallel operators run their work on a thread that nothing carries the keys to. <a href="effect/context_request.html#integration-with-vtask-and-scope">Integration with VTask and Scope</a> lists these operators. When a controller returns a <code>VTaskPath</code> or a <code>VStreamPath</code>, the Spring Boot starter runs it on such a thread too. <a href="effect/context_request.html#a-controller-that-returns-a-path">A controller that returns a path</a> shows how to carry the keys onto it.</p>
+<p><code>runAsync</code>, <code>detachOnCancel</code>, an <code>IOPath</code>'s parallel operators and a <code>VStreamPath</code>'s <code>parEvalMapUnordered</code> run their work on a thread that nothing carries the keys to. <a href="effect/context_request.html#integration-with-vtask-and-scope">Integration with VTask and Scope</a> lists the Path operators, and <a href="effect/../monads/context_scoped.html#which-threads-see-a-binding">Which threads see a binding</a> the stream ones.</p>
 <p>A <code>requireRole</code> there fails with a <code>NoSuchElementException</code>, not an <code>UnauthorisedException</code>, so the call is refused with an error rather than a 403. Code that asks <code>isBound()</code> first gets no such warning: the <a href="effect/context_security.html#token-propagation-to-downstream-services">HTTP client</a> sends no token, and the <a href="effect/context_security.html#audit-logging-with-security-context">audit log</a> names the user <code>unknown</code>.</p>
 </div>
 </div>
@@ -91618,12 +91612,13 @@ import org.higherkindedj.hkt.vtask.VTask;
 </pre>
 <div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJvZiIsICJhIiwgInJlZ2lzdGVyZWQiLCAia2V5IiwgIlRSQUNFX0lEIiwgInRhc2siLCAiZnJvbSIsICJmb3JrcyIsICJ0YXNrcyJd" data-since="v0.6.0"></div>
 <p>The diagram shows the binding of a registered key, <code>TRACE_ID</code>, reaching every task forked from the running thread. It stops at a thread an operator starts by itself, even one that forks tasks of its own there. <a href="monads/vstream_parallel.html"><code>VStreamPar</code></a> runs a stream's tasks at the same time, and its operators fall on both sides:</p>
-<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJUaG9zZSIsICJvZiIsICJyZWdpc3RlcmVkIiwgImtleXMiLCAiVGhvc2UiLCAib2YiLCAicmVnaXN0ZXJlZCIsICJrZXlzIiwgIlRob3NlIiwgIm9mIiwgInJlZ2lzdGVyZWQiLCAia2V5cyIsICJ8IiwgInwiLCAiVlRhc2tQYXRoLnppcFdpdGgiLCAiemlwV2l0aDMiLCAicGFyWmlwV2l0aCIsICJhbmQiLCAicmFjZSIsICJhbmQiLCAiRm9yUGF0aC5wYXIiLCAib3ZlciIsICJWVGFza1BhdGhgcyIsICJ8IiwgIlRob3NlIiwgIm9mIiwgInJlZ2lzdGVyZWQiLCAia2V5cyIsICJlYWNoIiwgInJ1bnMiLCAidGhyb3VnaCIsICJQYXIiLCAifCIsICJZZXMiLCAiaXQiLCAicnVucyIsICJpdHMiLCAidGFzayIsICJvbiIsICJ0aGUiLCAidGhyZWFkIiwgInRoYXQiLCAicnVucyIsICJ0aGUiLCAidGltZW91dCIsICJ8IiwgInwiLCAiVlRhc2tQYXRoLnRpbWVvdXQiLCAiYW5kIiwgIndpdGhUaW1lb3V0IiwgImFuZCIsICJSZXNpbGllbmNlLmJ1aWxkZXIodGFzaykud2l0aFRpbWVvdXQoZHVyYXRpb24iLCAifCIsICJZZXMiLCAidGhleSIsICJydW4iLCAidGhlIiwgInRhc2siLCAidGhyb3VnaCIsICJWVGFzay50aW1lb3V0IiwgInwiLCAifCIsICJDaXJjdWl0QnJlYWtlci5wcm90ZWN0IiwgImFuZCIsICJWVGFza1BhdGgud2l0aENpcmN1aXRCcmVha2VyIiwgInwiLCAiWWVzIiwgImVhY2giLCAiY2FsbCIsICJydW5zIiwgInVuZGVyIiwgInRoZSIsICJicmVha2VyJ3MiLCAiY2FsbFRpbWVvdXQiLCAidGhyb3VnaCIsICJWVGFzay50aW1lb3V0IiwgInwiLCAifCIsICJ3aGljaCIsICJtYXkiLCAib3V0bGl2ZSIsICJ0aGUiLCAiY2FsbGVyIiwgIklPUGF0aC5wYXJaaXBXaXRoIiwgInJhY2UiLCAiQ29tcGxldGFibGVGdXR1cmVQYXRoLnN1cHBseUFzeW5jIiwgIndpdGhvdXQiLCAiYW4iLCAiZXhlY3V0b3IiLCAib24iLCAiSlZNJ3MiLCAiY29tbW9uIiwgInBvb2wiLCAiUmVxdWVzdENvbnRleHQiLCAiUGF0dGVybnNdKC4uL2VmZmVjdC9jb250ZXh0X3JlcXVlc3QubWQjaW50ZWdyYXRpb24td2l0aC12dGFzay1hbmQtc2NvcGUiLCAibGlzdHMiLCAidGhlc2UiLCAid2l0aCIsICJ0aGUiLCAib3RoZXIiLCAiUGF0aCIsICJvcGVyYXRvcnMiXQ==" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJUaG9zZSIsICJvZiIsICJyZWdpc3RlcmVkIiwgImtleXMiLCAiVGhvc2UiLCAib2YiLCAicmVnaXN0ZXJlZCIsICJrZXlzIiwgIlRob3NlIiwgIm9mIiwgInJlZ2lzdGVyZWQiLCAia2V5cyIsICJ8IiwgInwiLCAiVlRhc2tQYXRoLnppcFdpdGgiLCAiemlwV2l0aDMiLCAicGFyWmlwV2l0aCIsICJhbmQiLCAicmFjZSIsICJhbmQiLCAiRm9yUGF0aC5wYXIiLCAib3ZlciIsICJWVGFza1BhdGhgcyIsICJ8IiwgIlRob3NlIiwgIm9mIiwgInJlZ2lzdGVyZWQiLCAia2V5cyIsICJlYWNoIiwgInJ1bnMiLCAidGhyb3VnaCIsICJQYXIiLCAifCIsICJ8IiwgIkEiLCAiVlRhc2tQYXRoIiwgIm9yIiwgIlZTdHJlYW1QYXRoIiwgImEiLCAiU3ByaW5nIiwgImNvbnRyb2xsZXIiLCAicmV0dXJucyIsICJ8IiwgIlRob3NlIiwgIm9mIiwgInJlZ2lzdGVyZWQiLCAia2V5cyIsICJ0aGUiLCAiU3ByaW5nIiwgIkJvb3QiLCAic3RhcnRlcl0oLi4vc3ByaW5nL3NwcmluZ19ib290X2ludGVncmF0aW9uLm1kI3RoZS1yZXF1ZXN0cy1jb250ZXh0IiwgImNhcnJpZXMiLCAidGhlbSIsICJvbnRvIiwgInRoZSIsICJ0aHJlYWQiLCAiaXQiLCAicnVucyIsICJ0aGUiLCAicGF0aCIsICJvbiIsICJ8IiwgIlllcyIsICJpdCIsICJydW5zIiwgIml0cyIsICJ0YXNrIiwgIm9uIiwgInRoZSIsICJ0aHJlYWQiLCAidGhhdCIsICJydW5zIiwgInRoZSIsICJ0aW1lb3V0IiwgInwiLCAifCIsICJWVGFza1BhdGgudGltZW91dCIsICJhbmQiLCAid2l0aFRpbWVvdXQiLCAiYW5kIiwgIlJlc2lsaWVuY2UuYnVpbGRlcih0YXNrKS53aXRoVGltZW91dChkdXJhdGlvbiIsICJ8IiwgIlllcyIsICJ0aGV5IiwgInJ1biIsICJ0aGUiLCAidGFzayIsICJ0aHJvdWdoIiwgIlZUYXNrLnRpbWVvdXQiLCAifCIsICJ8IiwgIkNpcmN1aXRCcmVha2VyLnByb3RlY3QiLCAiYW5kIiwgIlZUYXNrUGF0aC53aXRoQ2lyY3VpdEJyZWFrZXIiLCAifCIsICJZZXMiLCAiZWFjaCIsICJjYWxsIiwgInJ1bnMiLCAidW5kZXIiLCAidGhlIiwgImJyZWFrZXIncyIsICJjYWxsVGltZW91dCIsICJ0aHJvdWdoIiwgIlZUYXNrLnRpbWVvdXQiLCAifCIsICJ8IiwgIndoaWNoIiwgIm1heSIsICJvdXRsaXZlIiwgInRoZSIsICJjYWxsZXIiLCAiSU9QYXRoLnBhclppcFdpdGgiLCAicmFjZSIsICJDb21wbGV0YWJsZUZ1dHVyZVBhdGguc3VwcGx5QXN5bmMiLCAid2l0aG91dCIsICJhbiIsICJleGVjdXRvciIsICJvbiIsICJKVk0ncyIsICJjb21tb24iLCAicG9vbCIsICJSZXF1ZXN0Q29udGV4dCIsICJQYXR0ZXJuc10oLi4vZWZmZWN0L2NvbnRleHRfcmVxdWVzdC5tZCNpbnRlZ3JhdGlvbi13aXRoLXZ0YXNrLWFuZC1zY29wZSIsICJsaXN0cyIsICJ0aGVzZSIsICJ3aXRoIiwgInRoZSIsICJvdGhlciIsICJQYXRoIiwgIm9wZXJhdG9ycyJd" data-since="v0.6.0"></div>
 <div class="table-wrapper"><table><thead><tr><th>Operator</th><th>Its tasks see the caller's bindings</th></tr></thead><tbody>
 <tr><td><code>Par</code>: <code>map2</code>, <code>map3</code>, <code>zip</code>, <code>zip3</code>, <code>all</code>, <code>traverse</code>, <code>race</code></td><td>Those of registered keys</td></tr>
 <tr><td><code>Scope</code>: <code>allSucceed</code>, <code>anySucceed</code>, <code>firstComplete</code>, <code>accumulating</code>, then <code>join</code>, with or without the scope's own <code>timeout</code></td><td>Those of registered keys</td></tr>
 <tr><td><code>VStreamPar.parEvalMap</code></td><td>Those of registered keys</td></tr>
 <tr><td><code>VTaskPath.zipWith</code>, <code>zipWith3</code>, <code>parZipWith</code> and <code>race</code>, and <code>ForPath.par</code> over <code>VTaskPath</code>s</td><td>Those of registered keys: each runs through <code>Par</code></td></tr>
+<tr><td>A <code>VTaskPath</code> or <code>VStreamPath</code> a Spring controller returns</td><td>Those of registered keys: the <a href="monads/../spring/spring_boot_integration.html#the-requests-context">Spring Boot starter</a> carries them onto the thread it runs the path on</td></tr>
 <tr><td><code>VTask.timeout</code></td><td>Yes: it runs its task on the thread that runs the timeout</td></tr>
 <tr><td><code>VTaskPath.timeout</code> and <code>withTimeout</code>, and <code>Resilience.builder(task).withTimeout(duration)</code></td><td>Yes: they run the task through <code>VTask.timeout</code></td></tr>
 <tr><td><code>CircuitBreaker.protect</code>, and <code>VTaskPath.withCircuitBreaker</code></td><td>Yes: each call runs under the breaker's <code>callTimeout</code>, through <code>VTask.timeout</code></td></tr>
@@ -91665,7 +91660,7 @@ import org.higherkindedj.hkt.vtask.VTask;
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <p>A fork finds an unregistered key unbound, whatever the forking thread has bound. <code>get()</code> then throws, as <code>unregistered</code> shows, and <code>orElse</code> and <code>isBound()</code> take the unbound branch with no failure to warn you. So register every key a forked task reads.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
-<p>Some keys are not yours to register, such as a private one in another library. On JDK 25 the opt-in <a href="monads/../tooling/preview_engine.html"><code>hkj-structured-jdk25</code> module</a> forks through the JDK's own scope, where a fork sees every binding.</p>
+<p>Some keys are not yours to register, such as a private one in another library. On JDK 25 the opt-in <a href="monads/../tooling/preview_engine.html"><code>hkj-structured-jdk25</code> module</a> forks through the JDK's own scope, where a fork sees every binding of the thread that forks it. In a path that a Spring controller returns, that thread has the registered keys alone.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <h3 id="onto-a-thread-that-sees-none"><a class="header" href="#onto-a-thread-that-sees-none">Onto a thread that sees none</a></h3>
 <div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
@@ -113054,11 +113049,12 @@ public VTaskPath&lt;User&gt; getUser(@PathVariable String id) {
     // No thread pool configuration needed
 }
 </code></pre>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJydW5zIiwgInRoZSIsICJ0YXNrIiwgImFuZCIsICJjYXJyaWVzIiwgInRoZSIsICJyZXF1ZXN0J3MiLCAiY29udGV4dF0oI3RoZS1yZXF1ZXN0cy1jb250ZXh0IiwgIm9udG8iLCAiaXQiXQ==" data-since="v0.6.0"></div>
 <p><strong>Response Handling:</strong>
 The framework uses Spring's <code>DeferredResult</code>:</p>
 <ol>
 <li>Controller returns <code>VTaskPath</code></li>
-<li>Framework calls <code>VTask.runAsync()</code> on a virtual thread</li>
+<li>Framework runs the task on a virtual thread, and carries <a href="spring/spring_boot_integration.html#the-requests-context">the request's context</a> onto it</li>
 <li>Result is wrapped in <code>DeferredResult</code> with configurable timeout</li>
 <li>When complete, result is converted to HTTP 200 with JSON body</li>
 <li>On failure, returns configured error status (default: 500)</li>
@@ -113092,6 +113088,30 @@ public VTaskPath&lt;EnrichedUser&gt; getEnrichedUser(@PathVariable String id) {
 <li>Structured concurrency via <code>Scope</code> replaces <code>CompletableFuture.allOf()</code> with cancellation awareness</li>
 <li>Simpler imperative code style: blocking is free on virtual threads</li>
 </ul>
+<div class="hkj-ct-mark" data-kind="new" data-run="start" data-since="v0.6.0"></div>
+<h4 id="the-requests-context"><a class="header" href="#the-requests-context">The Request's Context</a></h4>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>The path runs on a thread of its own, and the starter carries the request's registered <code>ScopedValue</code> keys onto it. Bind a key in a servlet filter, as <a href="spring/../effect/context_security.html#establishing-security-context">Establishing Security Context</a> does, and the path's steps read it:</p>
+<!-- verify -->
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<pre><code class="language-java">@GetMapping("/users/{id}/profile")
+public VTaskPath&lt;Profile&gt; getProfile(@PathVariable String id) {
+    return Path.vtask(() -&gt; {
+        // Not the request's thread, but the filter's trace id is here
+        log.info("[{}] fetching profile {}", RequestContext.TRACE_ID.orElse("no trace"), id);
+        return fetchProfile(id);
+    });
+}
+</code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<ul>
+<li><strong>Who reads them:</strong> every step, the work under a timeout, each task <code>Par</code> or <code>Scope</code> forks, and code that runs while the response is written, such as a serialiser.</li>
+<li><strong>What loses them again:</strong> work that an operator puts on a thread of its own, as <code>detachOnCancel</code> and a stream's <code>parEvalMapUnordered</code> do. <a href="spring/../monads/context_scoped.html#which-threads-see-a-binding">Which threads see a binding</a> lists these operators.</li>
+<li><strong>Which keys cross:</strong> the library's <a href="spring/../effect/context_request.html"><code>RequestContext</code></a> and <a href="spring/../effect/context_security.html"><code>SecurityContext</code></a> register theirs. <a href="spring/../monads/context_scoped.html#a-key-of-your-own">Register a key of your own</a> to carry it too. An unregistered key reads as unbound in the path, and the <a href="spring/../tooling/preview_engine.html"><code>hkj-structured-jdk25</code> module</a> does not change that.</li>
+<li><strong>What does not cross:</strong> a plain <code>ThreadLocal</code>, such as the logging MDC and, by default, Spring Security's <code>SecurityContextHolder</code>. Read what you need from one in the controller method, before you build the path. A lambda you give the path runs on the path's thread.</li>
+</ul>
+<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+<p>The starter runs a returned <code>IOPath</code> or <code>FreePath</code> on the request's thread, so it sees every binding and every <code>ThreadLocal</code>. It carries nothing to a <code>CompletableFuturePath</code>, whose work starts before the method returns.</p>
 <hr />
 <h3 id="vstreampath-sse-streaming"><a class="header" href="#vstreampath-sse-streaming">5. VStreamPath: SSE Streaming on Virtual Threads</a></h3>
 <p><code>VStreamPath&lt;A&gt;</code> enables Server-Sent Events (SSE) streaming backed by virtual threads. No WebFlux or Reactor dependency required.</p>
@@ -113103,10 +113123,11 @@ public VStreamPath&lt;User&gt; streamUsers() {
     // Each element emitted as an SSE data: event with JSON payload
 }
 </code></pre>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJhbmQiLCAiY2FycmllcyIsICJ0aGUiLCAicmVxdWVzdCdzIiwgImNvbnRleHRdKCN0aGUtcmVxdWVzdHMtY29udGV4dCIsICJvbnRvIiwgIml0Il0=" data-since="v0.6.0"></div>
 <p><strong>Response Handling:</strong></p>
 <ol>
 <li>Controller returns <code>VStreamPath</code></li>
-<li>Framework starts a virtual thread to consume the stream</li>
+<li>Framework starts a virtual thread to consume the stream, and carries <a href="spring/spring_boot_integration.html#the-requests-context">the request's context</a> onto it</li>
 <li>Each element is written as an SSE <code>data:</code> event with JSON payload</li>
 <li>A completion event is sent when the stream ends</li>
 <li>On error, an SSE error event is sent</li>
@@ -121853,6 +121874,7 @@ spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.server.res
 <li><strong>A 4xx failure no longer logs at ERROR</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1658">#1658</a>). Every handler used to log it at ERROR with a stack trace. A 4xx failure, declared or configured, is now one WARN line naming its type, message and status, with no stack trace. A 5xx stays at ERROR, and each failure is counted in the metrics. See <a href="release-history/../spring/spring_boot_integration.html#logging-a-failure">Logging a failure</a>.</li>
 <li><strong>A <code>@WebMvcTest</code> slice renders an <code>Either</code> as the running application does</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/795">#795</a>). The starter joins Spring Boot's <code>@WebMvcTest</code> and <code>@JsonTest</code> slices, so a <code>Left(NotFound)</code> in a slice test is a 404, not a 200 carrying a serialised <code>Either</code>. A <code>@WebMvcTest</code>'s <code>@ImportAutoConfiguration</code> of the three <code>Hkj*AutoConfiguration</code> classes can go. See <a href="release-history/../spring/spring_boot_integration.html#slice-testing-with-webmvctest">Slice Testing with <code>@WebMvcTest</code></a>.</li>
 <li><strong>An <code>@HkjHttpClient</code> parameter annotation that can also annotate a type is written once</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1560">#1560</a>). One that is not repeatable, such as JetBrains' <code>@NotNull</code> or Lombok's <code>@NonNull</code>, was written twice on the generated <code>…HttpExchange</code> parameter, and the build failed with <code>is not a repeatable annotation interface</code>.</li>
+<li><strong>A returned <code>VTaskPath</code> or <code>VStreamPath</code> sees the request's context</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1883">#1883</a>). The starter runs each on a thread of its own, and now carries the registered <code>ScopedValue</code> keys there. So the path reads what a servlet filter binds to the library's <code>RequestContext</code> and <code>SecurityContext</code> keys. Spring Security's own context, a <code>ThreadLocal</code>, stays behind. See <a href="release-history/../spring/spring_boot_integration.html#the-requests-context">The Request's Context</a>.</li>
 <li><strong>A handler timeout of 0 means no timeout</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1804">#1804</a>). <code>hkj.virtual-threads.stream-timeout-ms</code>, <code>hkj.virtual-threads.default-timeout-ms</code> and <code>hkj.async.default-timeout-ms</code> set to 0 used to fall back to the server's async timeout, 30 seconds in Tomcat, so a stream meant to run until it ended was cut off. Each handler now gives the request its own timeout, 0 included.</li>
 <li><strong>A <code>VStreamPath</code> event stays on its <code>data:</code> line when the <code>JsonMapper</code> indents</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1805">#1805</a>). With <code>spring.jackson.serialization.indent-output: true</code>, each event's JSON spread over several lines, and a browser's <code>EventSource</code> read only the first. Events are now written without indentation; other JSON responses keep the setting.</li>
 <li><strong>Circuit breakers and bulkheads report to Micrometer</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1748">#1748</a>). Each <code>CircuitBreaker</code> bean gets a state gauge, a call counter by outcome and a count of its changes of state. Each <code>Bulkhead</code> bean gets gauges of its active calls and free permits. Every meter is tagged with the bean's name. See <a href="release-history/../spring/spring_boot_integration.html#monitoring-with-spring-boot-actuator">Monitoring with Spring Boot Actuator</a>.</li>
@@ -121928,6 +121950,7 @@ spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.server.res
 <li><strong>A forked task sees the bindings of registered <code>ScopedValue</code> keys only</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1880">#1880</a>). It used to see every binding of the thread that forked it. It now sees those of the request and security contexts' keys, and of each key given to <code>ContextPropagation.register</code>, in <code>org.higherkindedj.hkt.propagation</code>.</li>
 <li><strong>That covers every task <code>Par</code>, <code>Scope</code> or <code>parEvalMap</code> forks, and what is built on them</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1880">#1880</a>). On a <code>VTaskPath</code> that is <code>zipWith</code>, <code>zipWith3</code>, <code>parZipWith</code> and <code>race</code>. Elsewhere it is a parallel <code>ForPath</code> step, <code>traverseWith</code>, <code>PathOps</code>' <code>sequenceVTaskPar</code>, <code>traverseVTaskPar</code> and <code>raceVTask</code>, and <code>VResultPath.firstSuccess</code>, <code>allSucceed</code> and <code>allSucceedAccumulating</code>.</li>
 <li><strong>An unregistered key reads as unbound in a fork</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1880">#1880</a>). <code>get()</code> throws <code>NoSuchElementException: ScopedValue not bound</code>, and <code>orElse</code> and <code>isBound()</code> take the unbound branch without a word. Register a key of your own once, in the static initialiser of the class that declares it. For a key you cannot reach, add <code>hkj-structured-jdk25</code>, which keeps every binding.</li>
+<li><strong>A <code>VTaskPath</code> or <code>VStreamPath</code> a controller returns finds the request's registered keys bound</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1883">#1883</a>). They used to read as unbound there, so <code>isBound()</code> and <code>orElse</code> now give the other answer. <code>requireRole</code> now checks the user, where it threw <code>NoSuchElementException</code>. A key the path binds for itself keeps the path's own value.</li>
 <li><strong><code>Scope.accumulating</code> gives lists that cannot be changed, and refuses a null error</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1880">#1880</a>). Adding to the list in its <code>Valid</code> or <code>Invalid</code> now throws <code>UnsupportedOperationException</code>: copy it first. An <code>errorMapper</code> that returns null fails the join with a <code>NullPointerException</code> that says so, where the null used to sit in the list of errors.</li>
 <li><strong>A thread dump no longer groups forks under their scope</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1880">#1880</a>). A <code>named</code> scope's forks are threads called <code>name/fork-1</code>, <code>name/fork-2</code> and so on, which <code>jcmd &lt;pid&gt; Thread.dump_to_file</code> lists; <code>jstack</code> shows no virtual thread. A scope's timeout is kept by one daemon thread, <code>hkj-scope-timer</code>. The <code>hkj-structured-jdk25</code> module keeps the JDK's grouping.</li>
 <li><strong>A <code>SagaError</code> names a step made by <code>Saga.of</code> or <code>Saga.noCompensation</code> by its place in the run</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1919">#1919</a>). Such a step after the first was named <code>step-1</code> in <code>failedStep()</code>, in each compensation's <code>stepName()</code>, and in the message of a <code>SagaExecutionException</code>. It is now <code>step-2</code>, <code>step-3</code> and so on, so code that looked for <code>step-1</code> there sees the new name.</li>
