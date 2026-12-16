@@ -17754,6 +17754,11 @@ With the build plugin, the HKJ checker's `discarded-effect` check stops the
 build here: "This IOPath is built but never used: it describes work that has not
 run." A call such as `ref.set(7)`, which builds a `VTask`, draws the same error.
 
+An expression-bodied `void` lambda or method reference whose target interface
+declares no `throws` clause, such as `ids.forEach(ref::set)`, drops the effect
+in the same way. When the dropped effect is an anonymous `VTask`, the message
+names its interface or superclass.
+
 The usual fix is to make the work part of the Path you return, so it runs when
 that Path runs:
 
@@ -17772,8 +17777,9 @@ Path.ioRunnable(() -> log.info("Order placed")).unsafeRun();  // logged now
 ```
 
 Assigning the Path to a variable also quiets the check, but the work still
-waits for something to run it. So does `run()` on an `IOPath` or a
-`VTaskPath`, which returns the underlying `IO` or `VTask` without running it.
+waits for something to run it. So does `run()` on an `IOPath`, which returns
+the underlying `IO` without running it.
+
 Each deferred Path runs this way:
 
 | Path | Runs with |
@@ -17798,6 +17804,21 @@ the `GenericPath` it returns holds an `IO` that has not run:
 
 An eager Path dropped the same way has already done its work and loses only its
 result, so the check leaves it alone.
+
+The checker cannot tell from a signature alone whether a method runs, reads or
+builds a task. Its type-based heuristic skips calls whose declared return type
+is a type parameter of the enclosing class or interface, such as `VTask.run()`,
+`VTask.execute()`, `Effectful.unsafeRun()`, `CompletableFuture.join()`,
+`Supplier.get()` or `Function.apply()`. Because it checks only declared return
+types, a `Supplier.get()` or `Function.apply()` call can still construct a task
+and go unreported. By contrast, `VTaskPath.run()` directly declares `VTask` as
+its return type, so dropping its result is still detected. A test helper of your
+own that takes a `Runnable`, such as `assertRefused(() -> ref.set(null))`, is
+reported, because the check cannot tell it from `CompletableFuture.runAsync`.
+Have the helper take a functional interface whose method declares
+`throws Throwable`, as AssertJ's `assertThatThrownBy` does via
+`ThrowingCallable`, or put `@SuppressWarnings("discarded-effect")` on the
+enclosing test method.
 
 ---
 
@@ -94888,7 +94909,7 @@ error javac reports, so its severity only labels the line.
 | `effect-composition` | `Interpreters.combine()` called with an unsupported arity | error | Companion |
 | `transformer-missing-monad` | Zero-arg construction of `EitherT`/`OptionalT`/`MaybeT`/`ReaderT`/`StateT`/`WriterTMonad` (the outer `Monad<F>`, and `Monoid<W>` for WriterT, is required) | error | Companion |
 | `free-switch-exhaustive` | A `switch` over `Free` matching `Pure`/`Suspend`/`FlatMapped` but missing `HandleError`/`Ap` | error | Companion |
-| `discarded-effect` | A **deferred** Path or a `VTask` built and dropped as a bare statement. Calls such as `ref.set(7)` build a task whose work waits until it runs | error | No: sole signal |
+| `discarded-effect` | A **deferred** Path or a `VTask` built and dropped as a bare statement, or by a lambda or method reference whose method returns nothing and declares no `throws` | error | No: sole signal |
 | `error-type-mismatch` | A step of an `EitherPath`, `ValidationPath`, `VResultPath` or `EitherOrBothPath` chain that fails with an error the chain does not carry. It names the supertype to type the chain on and where, or says to map the step's error | **warn** | Companion |
 | `kind-value-narrow` | `.value()` on a bare `Kind` (it is on the concrete transformer; narrow first) | error | Companion |
 | `witness-arity` | A higher-kinded witness (type parameter or class) not `WitnessArity`-bounded, used as `Kind`/`Kind2`/`Monad`/`Functor`/`Applicative` | error | Companion |
@@ -94917,6 +94938,23 @@ sealed capability over `IOPath`, `VTaskPath`, `VResultPath`,
 `TrampolinePath`, `FreePath` and `FreeApPath`. `CompletableFuturePath` is excluded —
 its future is already in flight — and so is `GenericPath`, whose
 laziness depends on the `F` it wraps.
+
+It also checks an expression-bodied lambda or method reference targeting a
+`void` method with no `throws`, such as `Consumer.accept` or `Runnable.run`
+(including inherited ones). A lambda with a block body is
+checked statement by statement. The checker cannot tell from a signature alone
+whether a method runs, reads or builds a task. Its type-based heuristic skips
+calls whose declared return type is a type parameter of the enclosing class or
+interface, such as `VTask.run()`, `VTask.execute()`, `Effectful.unsafeRun()`,
+`CompletableFuture.join()`, `Supplier.get()` or `Function.apply()`. Because this
+rule inspects only declared return types, a `Supplier.get()` or
+`Function.apply()` call can still construct a task and go unreported. By
+contrast, `VTaskPath.run()` directly declares `VTask` as its return type, so
+dropping its result is still reported. A target that declares `throws`, such as
+AssertJ's `ThrowingCallable`, is not checked. A test helper of your own that
+takes a `Runnable` is reported: have it take a functional interface whose method
+declares `throws Throwable`, or put `@SuppressWarnings("discarded-effect")` on
+the narrowest declaration around the call.
 ~~~
 
 ~~~admonish info title="Generated sources are not checked"
@@ -95092,7 +95130,9 @@ better to miss a real mistake than to report a false one. When a type
 cannot be resolved (type variables, wildcards, a method reference
 the check does not read, indirect construction, runtime polymorphism)
 the check is **skipped silently**. The library's runtime checks remain the safety net for
-anything the compiler cannot see.
+anything the compiler cannot see. Under `discarded-effect`, a custom
+`Runnable` assertion helper is an accepted false positive, because `Runnable.run()`
+matches side-effect runners by signature.
 
 ~~~admonish info title="Key Takeaways"
 * The checker catches 13 classes of HKJ mistake at compile time,
@@ -106469,6 +106509,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **That module fails loudly where it cannot load** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). On another JDK, or without the flag, each parallel operation fails with an `IllegalStateException` that says so. `-Dhkj.scope.engine=virtual` runs the default engine with the module still present.
 - **The checker's `path-type-mismatch` note writes `(...)` after a conversion that takes an argument** ([#1689](https://github.com/higher-kinded-j/higher-kinded-j/issues/1689)). It told a `MaybePath` step in an `EitherPath` chain to use `toEitherPath()`, which `MaybePath` lacks. It keeps `()` where an overload takes none. See [Compile-Time Checks](../tooling/compile_checks.md).
 - **The checker's `discarded-effect` check now flags a dropped `FreeApPath`** ([#1856](https://github.com/higher-kinded-j/higher-kinded-j/issues/1856)). `FreeApPath` now implements `Deferred`, so a bare statement that builds and drops one fails compilation. Interpret it with `foldMap` or `foldMapKind`, return it, or pass it on. See [A deferred Path built and dropped](../effect/capabilities.md#discarded-effect).
+- **The checker's `discarded-effect` check catches a task that a lambda or method reference drops** ([#1687](https://github.com/higher-kinded-j/higher-kinded-j/issues/1687)). `ids.forEach(ref::set)` builds a task per id and runs none, and now [stops the build](#build-changes). A heuristic skips calls returning an enclosing type parameter, such as `VTask.execute()`, `Supplier.get()` or `Function.apply()`; `VTaskPath.run()` stays checked. An anonymous `VTask` names its type. See [Compile-Time Checks](../tooling/compile_checks.md).
 
 ---
 
@@ -106544,6 +106585,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 | Optics | The same with `-Xlint:rawtypes -Werror`, for such a record whose type parameter javac does not show, now generated naming it raw | The same | [#1823](https://github.com/higher-kinded-j/higher-kinded-j/issues/1823) |
 | Mapping | Specs naming each other's `Impl`, directly or through others, in a default method's signature or a type each maps | Use the spec interface as the type there, or move the name into a `static` method | [#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775) |
 | Build and tooling | With the HKJ checker enabled, a bare statement that builds and drops a `FreeApPath`. The diagnostic begins `This FreeApPath is built but never used` | Interpret it with `foldMap` or `foldMapKind`, return it, or pass it on. For an intentional discard, put `@SuppressWarnings("discarded-effect")` on the narrowest declaration around it | [#1856](https://github.com/higher-kinded-j/higher-kinded-j/issues/1856) |
+| Build and tooling | With the HKJ checker enabled, a lambda or method reference that builds a `Deferred` Path or a `VTask` where the method it implements returns nothing and declares no `throws`, such as `ids.forEach(ref::set)`. The diagnostic begins `This VTask is built but never used` | Run the task where it is built, or build one from them all and run that. A test helper of your own that takes a `Runnable` can take a functional interface whose method declares `throws Throwable` instead, such as AssertJ's `ThrowingCallable`, or put `@SuppressWarnings("discarded-effect")` on the narrowest declaration around the call | [#1687](https://github.com/higher-kinded-j/higher-kinded-j/issues/1687) |
 
 ### Deprecated for removal in 0.8.0 {#deprecated}
 
