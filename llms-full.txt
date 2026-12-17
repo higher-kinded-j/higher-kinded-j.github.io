@@ -4420,6 +4420,7 @@ It speaks the family vocabulary exactly (`map`/`via`/`then` on the success chann
 
 ~~~admonish info title="What You'll Learn"
 - Constructing VResultPath with the `Path.vresult*` factories
+- Running independent calls at once with `ForPath.par`, and chaining the rest with `ForPath`
 - Speaking the family vocabulary (`map`/`via`/`then`, `mapError`/`recover`/`recoverWith`/`bimap`) over `VTask<Either<E, A>>`
 - Outcome-aware structured concurrency: `firstSuccess`, `allSucceed`, `allSucceedAccumulating`, `withTimeout`, `bracketOutcome`
 - Railway-aware resilience: `withRetry`/`withCircuitBreaker`/`withBulkhead`/`withTimeout`
@@ -4442,6 +4443,26 @@ VResultPath<E, A> p3 = Path.vresultEither(either);        // lift a decided Eith
 VResultPath<E, A> p4 = Path.vresult(vtaskOfEither);       // lift the carrier
 VResultPath<E, A> p5 = Path.vresultDefer(() -> decide()); // defer the decision itself
 ```
+
+---
+
+## Several calls in one comprehension {#several-calls}
+
+`ForPath` keeps every value a later step needs in scope. `par` runs calls that do not depend on each other at once, each on a virtual thread of its own:
+
+<!-- verify -->
+``` java
+VResultPath<OrderError, OrderResult> place(OrderRequest request) {
+    return ForPath.par(
+            lookupAndValidateCustomer(request.customerId()),       // these two calls
+            validateShippingAddress(request.shippingAddress()))    // run at once
+        .from(t -> buildValidatedOrder(request, t._1()))           // then this, after both
+        .from(t -> reserveThenFulfil(t._3()))
+        .yield((customer, address, order, result) -> result);
+}
+```
+
+The first failure cancels the other call. A `Left` becomes the result, and a thrown exception fails the path. `zipWith` and `zipWith3` run their paths one after the other instead, and stop at the first `Left`. `VTaskPath.zipWith` runs both at once. To call a path once for each element of a list, return `VResultPath.allSucceed` from a `from` step. [ForPath Parallel Composition](forpath_par.md#vresultpath-typed-errors-run-at-once) has the details.
 
 ---
 
@@ -4469,7 +4490,7 @@ VResultPath<OrderError, OrderResult> fulfilled =
 
 - **`firstSuccess`**: first `Right` wins and cancels the rest; if every candidate fails, the result is `Left` of **all** their errors (`NonEmptyList`, in candidate order). A winning `Right` outranks defects: a candidate that throws is a defect, and it fails the race only when no candidate ever succeeds.
 - **`allSucceed`**: fail-fast; the first typed failure cancels the remaining tasks and becomes the result.
-- **`allSucceedAccumulating`**: run everything to completion and collect every typed failure at once.
+- **`allSucceedAccumulating`**: run everything to completion, unless a task throws, and collect every typed failure at once. A task that throws is a defect: it fails the whole operation and cancels the tasks still running.
 - **`withTimeout(duration, onTimeout)`**: a timeout becomes the designated typed error, on the railway.
 - **`bracketOutcome`**: once the resource is acquired, release *always* runs and receives the outcome as an `Either<Maybe<E>, B>`, so confirm-vs-compensate is decided from the result. A typed failure from `acquire` skips both `use` and `release`, since nothing was acquired. This is the substrate the order example's deferred compensation Saga hangs on.
   - A typed failure from `use` arrives as `Left(Just(error))`. A defect inside `use` is typed through `onDefect` first, so it arrives the same way whenever `onDefect` can build one.
@@ -5276,11 +5297,13 @@ no rewrapping, no boilerplate.
 | `TryPath<A>` | `ForPath.from(tryPath)` | No |
 | `IOPath<A>` | `ForPath.from(ioPath)` | No |
 | `VTaskPath<A>` | `ForPath.from(vtaskPath)` | No |
+| `VResultPath<E, A>` | `ForPath.from(vresultPath)` | No |
 | `IdPath<A>` | `ForPath.from(idPath)` | No |
 | `NonDetPath<A>` | `ForPath.from(nonDetPath)` | Yes |
+| `FreePath<F, A>` | `ForPath.from(freePath)` | No |
 | `GenericPath<F, A>` | `ForPath.from(genericPath)` | Optional |
 
-All nine path types support up to **12 chained bindings**. The `when()` guard operation
+Every path type in the table supports up to **12 chained bindings**. The `when()` guard operation
 is only available for Path types backed by `MonadZero`, which can represent emptiness
 or failure.
 
@@ -5447,7 +5470,7 @@ as it works directly with the transformer's `Kind` representation.
 * **ForPath eliminates boilerplate** when composing Path types in for-comprehension style
 * **Entry points accept Path types directly** and return Path types
 * **All For operations are supported**: `from()`, `let()`, `when()` (where applicable), `yield()`
-* **`par()` expresses independent computations** with true concurrency for VTaskPath
+* **`par()` expresses independent computations** with true concurrency for VTaskPath and VResultPath
 * **Optics integration** via `focus()` and `match()` enables structural navigation
 * **Type safety is preserved** throughout the comprehension
 ~~~
@@ -9049,7 +9072,7 @@ Try<List<String>> result = task.runSafe();
 
 # ForPath Parallel Composition
 
-Sequential comprehensions with `.from()` force each step to wait for the previous one, even when two computations don't depend on each other. If you're fetching a user profile and loading application config, there's no reason the config call should wait for the profile to finish. The `par()` combinator lets you declare this independence explicitly, and for `VTaskPath`, that declaration translates into genuine concurrent execution on virtual threads.
+Sequential comprehensions with `.from()` force each step to wait for the previous one, even when two computations don't depend on each other. If you're fetching a user profile and loading application config, there's no reason the config call should wait for the profile to finish. The `par()` combinator lets you declare this independence explicitly, and for `VTaskPath` and `VResultPath`, that declaration translates into genuine concurrent execution on virtual threads.
 
 ## Combining Independent Values
 
@@ -9085,7 +9108,7 @@ MaybePath<String> result =
 
 ## VTaskPath: True Parallel Execution
 
-This is where `par()` really shines. For `VTaskPath`, it uses `Par.map2`/`Par.map3` under the hood, which forks each onto a virtual thread. Independent computations genuinely execute concurrently, so the total time is the *maximum* of the individual times rather than the *sum*:
+This is where `par()` really shines. For `VTaskPath`, it runs through [`Par`](../monads/vtask_monad.md#parallel-composition-with-par), which forks each onto a virtual thread. Independent computations genuinely execute concurrently, so the total time is the *maximum* of the individual times rather than the *sum*:
 
 <!-- verify -->
 ```java
@@ -9100,6 +9123,27 @@ String response = result.run().run();
 ```
 
 For two 50ms API calls, this means ~50ms total instead of ~100ms sequential.
+
+The first failure cancels the other paths, and `par()` ends once they have stopped. A forked path sees the caller's bindings of [registered `ScopedValue` keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal`. Bind a path that needs the calling thread with `.from()`.
+
+## VResultPath: Typed Errors, Run at Once {#vresultpath-typed-errors-run-at-once}
+
+`VResultPath` runs `par()` the same way, and keeps its typed errors. The first failure to arrive cancels the other paths. A `Left` becomes the result; a thrown exception fails the path, and `unsafeRun()` throws it:
+
+<!-- verify -->
+```java
+VResultPath<String, String> response =
+    ForPath.par(
+            Path.vresultDefer(() -> fetchUser(userId)),   // virtual thread 1
+            Path.vresultDefer(() -> fetchConfig()))       // virtual thread 2
+        .yield((user, config) -> buildResponse(user, config));
+
+// the combined response, or the first Left a fetch returned;
+// a thrown exception escapes unsafeRun()
+Either<String, String> result = response.unsafeRun();
+```
+
+When both fail, which failure arrives first depends on timing. `zipWith` runs the same two paths one after the other, and stops at the first `Left`.
 
 ## IOPath and IdPath
 
@@ -9141,7 +9185,8 @@ MaybePath<String> result =
 
 | Path Type | Behaviour |
 |-----------|-----------|
-| `VTaskPath` | True concurrency via `Par.map2`/`Par.map3` on virtual threads |
+| `VTaskPath` | True concurrency on virtual threads, whether `par()` opens the comprehension or comes later; the first failure cancels the others |
+| `VResultPath` | The same, with the first `Left` as the result |
 | `IOPath` | Sequential (applicative, not parallel) |
 | `MaybePath`, `OptionalPath` | Sequential; short-circuits on Nothing/empty |
 | `EitherPath`, `TryPath` | Sequential; short-circuits on Left/Failure |
@@ -9234,6 +9279,20 @@ MaybePath<Kind<ListKind.Witness, Integer>> flat =
 
 // Result: Just([1, 10, 2, 20, 3, 30])
 ```
+
+## VResultPath: Return `allSucceed` from a Step {#vresultpath-allsucceed}
+
+A `VResultPath` comprehension has no `traverse`, `sequence` or `flatTraverse`, since those take `Kind` values. To call a path once for each element, return `VResultPath.allSucceed` from a `from` step:
+
+<!-- verify -->
+```java
+VResultPath<String, List<Integer>> reserved =
+    ForPath.from(Path.<String, List<String>>vresultRight(List.of("sku-1", "sku-2")))
+        .from(skus -> VResultPath.allSucceed(skus.stream().map(sku -> reserve(sku)).toList()))
+        .yield((skus, quantities) -> quantities);
+```
+
+It runs the calls at once, and the first `Left` cancels the rest. `allSucceedAccumulating` runs them all and keeps every typed error, though a call that throws fails it and cancels the rest.
 
 ~~~admonish example title="See Example Code"
 [ForTraverseComprehensionExample.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/basic/expression/ForTraverseComprehensionExample.java)
@@ -12888,7 +12947,7 @@ What an operator's work sees of the request depends on the thread the work runs 
 | The work runs on | Operators | It sees |
 |---|---|---|
 | The thread that runs the path | `withRetry`, `withBulkhead`, `withTimeout` and `withCircuitBreaker`, on an `IOPath`, a `VTaskPath` or a `VResultPath` | Every binding on that thread, and its `ThreadLocal`s, such as the logging MDC |
-| A virtual thread that `Par` or `Scope` forks from it | `zipWith`, `zipWith3`, `parZipWith` and `race` on a `VTaskPath`, and `ForPath.par` over them; `VResultPath.allSucceed`, `allSucceedAccumulating` and `firstSuccess`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask` | That thread's bindings of [registered keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal` |
+| A virtual thread that `Par` or `Scope` forks from it | `zipWith`, `zipWith3`, `parZipWith` and `race` on a `VTaskPath`; `ForPath.par` over `VTaskPath`s or `VResultPath`s, at the start of a comprehension or later in it; `VResultPath.allSucceed`, `allSucceedAccumulating` and `firstSuccess`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask` | That thread's bindings of [registered keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal` |
 | A thread that nothing carries the request to | `runAsync`; `detachOnCancel`; `parZipWith` and `race` on an `IOPath`; `PathOps.parSequenceIO`, `parZip3`, `parZip4` and `raceIO`; `CompletableFuturePath.supplyAsync` without an executor, and `supplyAsyncWithRetry` | No binding, and no plain `ThreadLocal` |
 
 Three cases differ from the table:
@@ -69418,7 +69477,7 @@ A monad transformer, such as `StateT`, is a `Monad` over `Kind`, so `For` chains
 ## Things people get wrong {#things-people-get-wrong}
 
 ~~~admonish warning title="Common Misunderstandings"
-- **"`par` runs the steps at the same time."** It marks them as independent, and the instance's `map2` decides how they run. `ForPath.par` on `VTaskPath` is the one that runs them at once.
+- **"`par` runs the steps at the same time."** It marks them as independent, and the instance's `map2` decides how they run. `ForPath.par` on `VTaskPath` and on `VResultPath` are the ones that run them at once.
 - **"`List` has `when`, so my chain does."** Only a chain started from a `MonadZero`, such as `Instances.monadZero(list())`, has `when`. Started from `Instances.monad(list())`, it has none.
 - **"`For` is Java's version of Scala's `for`."** It is a library builder, with no compiler support. Each step is a method call you can read in the source.
 ~~~
@@ -79761,10 +79820,10 @@ The diagram shows the binding of a registered key, `TRACE_ID`, reaching every ta
 
 | Operator | Its tasks see the caller's bindings |
 |---|---|
-| `Par`: `map2`, `map3`, `zip`, `zip3`, `all`, `traverse`, `race` | Those of registered keys |
+| `Par`: `map2`, `map3`, `map4`, `zip`, `zip3`, `all`, `traverse`, `race` | Those of registered keys |
 | `Scope`: `allSucceed`, `anySucceed`, `firstComplete`, `accumulating`, then `join`, with or without the scope's own `timeout` | Those of registered keys |
 | `VStreamPar.parEvalMap` | Those of registered keys |
-| `VTaskPath.zipWith`, `zipWith3`, `parZipWith` and `race`, and `ForPath.par` over `VTaskPath`s | Those of registered keys: each runs through `Par` |
+| `VTaskPath.zipWith`, `zipWith3`, `parZipWith` and `race`, and `ForPath.par` over `VTaskPath`s or `VResultPath`s, wherever it comes in the comprehension | Those of registered keys: each runs through `Par` |
 | A `VTaskPath` or `VStreamPath` a Spring controller returns | Those of registered keys: the [Spring Boot starter](../spring/spring_boot_integration.md#the-requests-context) carries them onto the thread it runs the path on |
 | A `TraversalPath`'s `traverseWith`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask`; `VResultPath.firstSuccess`, `allSucceed` and `allSucceedAccumulating` | Those of registered keys: each runs through `Par` or `Scope` |
 | A `FocusPath`'s or `AffinePath`'s `traverseWith` | Yes: it forks nothing, so the returned task runs on the thread that runs it |
@@ -85181,7 +85240,7 @@ VResultPath<OrderError, InventoryReservation> result =
 |------------|----------|
 | `firstSuccess(candidates)` | First `Right` wins and cancels the rest; typed failures are collected, and only when every candidate fails does the race fail with all of them |
 | `allSucceed(tasks)` | Wait for all tasks; the first typed failure cancels the rest (fail-fast) |
-| `allSucceedAccumulating(tasks)` | Run everything to completion; collect every typed failure at once |
+| `allSucceedAccumulating(tasks)` | Run everything to completion and collect every typed failure at once; a task that throws fails it and cancels the rest |
 | `withTimeout(duration, onTimeout)` | Overrunning the deadline becomes the designated typed error, on the railway |
 
 A warehouse failing with a typed `Left` does not abort the race; errors stay in the value channel rather than being thrown and caught. Under the hood these combinators run on the same `Scope`/`ScopeJoiner` substrate documented in [Structured Concurrency](../monads/vtask_scope.md); reach for raw `Scope` directly when your tasks have no typed error channel.
@@ -92675,7 +92734,7 @@ ForPath.par(pathA, pathB) → Steps2 → .let() / .from() / .yield()
 ForPath.par(pathA, pathB, pathC) → Steps3 → .let() / .from() / .yield()
 ```
 
-For `VTaskPath`, `par()` forks each step onto a virtual thread, achieving true concurrency. For other Path types, execution is sequential but the code documents the dependency structure of your workflow.
+For `VTaskPath` and `VResultPath`, `par()` forks each step onto a virtual thread, achieving true concurrency. For other Path types, execution is sequential but the code documents the dependency structure of your workflow.
 
 ~~~admonish tip title="Read First"
 Before starting this tutorial, read the [ForPath Comprehension](../../effect/forpath_comprehension.md) chapter, particularly the [ForPath Parallel Composition](../../effect/forpath_par.md) section.
@@ -92698,7 +92757,7 @@ Master parallel composition across multiple Path types, from simple value combin
 - Chaining `.let()` after `par()`
 - Comparing `par()` (applicative) vs `from()` (monadic) semantics
 
-**Key insight**: `par()` expresses *independence*, not necessarily *concurrency*. The same code works across all Path types, but only VTaskPath delivers true parallel execution. This separation of intent from implementation lets you write correct, clear code regardless of the underlying execution model.
+**Key insight**: `par()` expresses *independence*, not necessarily *concurrency*. The same code works across all Path types, but only VTaskPath and VResultPath deliver true parallel execution. This separation of intent from implementation lets you write correct, clear code regardless of the underlying execution model.
 
 **Links to documentation**: [ForPath Comprehension](../../effect/forpath_comprehension.md)
 
@@ -106465,6 +106524,9 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **An effect algebra over an operation with a raw component compiles under `-Werror`** ([#1923](https://github.com/higher-kinded-j/higher-kinded-j/issues/1923)). The smart constructors in its `Ops` class repeat the component's type, so a raw one, such as a plain `List`, drew a `rawtypes` warning where your own `@SuppressWarnings` cannot reach.
 - **A step made by `Saga.of` or `Saga.noCompensation` is named by its place in the run** ([#1919](https://github.com/higher-kinded-j/higher-kinded-j/issues/1919)). Each was named `step-1`, so a failed third step was reported as `step-1`, and so was each compensation. A `SagaError` now names it `step-3`, and the compensations `step-2` and `step-1`, as it already named a failure outside any step.
 - **A `SagaBuilder` step whose function throws, or returns null, is reported by its name** ([#1926](https://github.com/higher-kinded-j/higher-kinded-j/issues/1926)). The function ran before its step started, so a `SagaError` named the step by its place, such as `step-2`, and a null was reported as `action must not be null`.
+- **`ForPath` takes a `VResultPath`, and its `par` runs calls with typed errors at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)). `ForPath.from(path)` keeps every value in scope for later steps. `ForPath.par(a, b)` runs two calls on virtual threads of their own, and the first `Left` or exception cancels the other. `VResultPath.zipWith` still runs them in order. See [VResultPath: Typed Errors, Run at Once](../effect/forpath_par.md#vresultpath-typed-errors-run-at-once).
+- **A `par` step later in a `VTaskPath` comprehension runs its paths at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), as `ForPath.par` at the start of one does. See [What a running program can notice](#runtime-changes).
+- **`Par.map4` runs four tasks at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), as `map2` and `map3` do, and the first failure cancels the other three.
 
 ---
 
@@ -106573,6 +106635,8 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **A thread dump no longer groups forks under their scope** ([#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880)). A `named` scope's forks are threads called `name/fork-1`, `name/fork-2` and so on, which `jcmd <pid> Thread.dump_to_file` lists; `jstack` shows no virtual thread. A scope's timeout is kept by one daemon thread, `hkj-scope-timer`. The `hkj-structured-jdk25` module keeps the JDK's grouping.
 - **A `SagaError` names a step made by `Saga.of` or `Saga.noCompensation` by its place in the run** ([#1919](https://github.com/higher-kinded-j/higher-kinded-j/issues/1919)). Such a step after the first was named `step-1` in `failedStep()`, in each compensation's `stepName()`, and in the message of a `SagaExecutionException`. It is now `step-2`, `step-3` and so on, so code that looked for `step-1` there sees the new name.
 - **A `SagaError` names a `SagaBuilder` step whose function throws, or returns null, by the step's own name** ([#1926](https://github.com/higher-kinded-j/higher-kinded-j/issues/1926)). `failedStep()` was the step's place, such as `step-2`. The `NullPointerException` for a null now says `action must not return null`.
+- **A `par` step later in a `VTaskPath` comprehension runs its paths at once, each on a virtual thread** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)). It ran them in turn, so a failure stopped the rest. Now a path can act when another fails, unless it has not started. Which failure you see depends on timing. Bind a path that must wait for another with `from`.
+- **A path in a later `VTaskPath` `par` step sees only [registered](../monads/context_scoped.md#a-key-of-your-own) `ScopedValue` keys** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), not a plain `ThreadLocal` the caller set, such as the logging MDC or Spring's `@Transactional` transaction. Bind it with `from` to keep it on the calling thread.
 
 ### What stops a build that compiled {#build-changes}
 
