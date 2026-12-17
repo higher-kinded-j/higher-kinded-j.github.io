@@ -2514,7 +2514,7 @@ IOPath<String> fetchB = Path.io(() -> callServiceB());
 // Run in parallel, combine results
 IOPath<String> combined = fetchA.parZipWith(fetchB, (a, b) -> a + b);
 
-// Race: first to complete wins
+// Race: first to complete wins, even a failure
 IOPath<String> fastest = fetchA.race(fetchB);
 
 // Run many in parallel
@@ -3053,7 +3053,7 @@ See [Benchmarks & Performance](../benchmarks.md) for full details, comparison be
 - [Structured Concurrency](../monads/vtask_scope.md) - Scope and ScopeJoiner for task coordination
 - [Resource Management](../monads/vtask_resource.md) - Bracket pattern for safe resource handling
 - [Shared State](../monads/vtask_shared_state.md) - `Ref`, `Promise` and `memoize()` for state that tasks share
-- [IOPath](path_io.md) - Platform thread-based effect path for single-threaded scenarios
+- [IOPath](path_io.md) - The synchronous effect path, run on the calling thread
 - [Composition Patterns](composition.md) - More composition techniques applicable to all Path types
 - [Patterns and Recipes](patterns.md) - Resilience and resource patterns
 ~~~
@@ -3436,8 +3436,10 @@ IOPath<Profile> sequential = fetchUser.zipWith(fetchPrefs, Profile::new);
 IOPath<Profile> parallel = fetchUser.parZipWith(fetchPrefs, Profile::new);
 ```
 
-The operations are the same; the execution strategy differs. Use `parZipWith`
-when you want to make the parallel intent explicit.
+The values are the same; the execution strategy differs. Use `parZipWith`
+when you want to make the parallel intent explicit. Each side runs on a virtual
+thread of its own, which sees the [registered context keys](../monads/context_scoped.md#a-key-of-your-own)
+and no plain `ThreadLocal`, and the first failure cancels the other.
 
 ### N-ary Parallel Composition
 
@@ -3498,8 +3500,9 @@ IOPath<Config> fastest = primary.race(backup);
 | List of independent operations | `parSequenceIO` |
 | Want fastest of alternatives | `race` |
 
-The wrong choice doesn't break correctness, just performance. When in doubt,
-prefer sequential; parallelise when profiling shows it matters.
+A forked step sees no plain `ThreadLocal`, and the first failure interrupts the
+others partway through and stops any not yet started. When in doubt, prefer
+sequential; parallelise when profiling shows it matters.
 
 ~~~admonish tip title="See Also"
 See [Advanced Effect Topics](advanced_topics.md) for comprehensive coverage of
@@ -5613,8 +5616,8 @@ IOPath<Report> report = PathOps.parZip4(
 );
 ```
 
-All operations start immediately and run concurrently. The result is available
-when all complete.
+All operations start immediately, each on a virtual thread of its own. The
+result is available when all complete, and the first failure cancels the others.
 
 ### parSequenceIO: List Parallelism
 
@@ -5629,7 +5632,7 @@ List<IOPath<User>> fetches = userIds.stream()
 // There is no sequential `sequenceIO`: an IOPath is a description, so running a
 // list of them one after another is a fold over `via`. What PathOps offers is
 // the parallel form.
-// Parallel: ~1 * fetchTime (with enough threads)
+// Parallel: ~1 * fetchTime, each fetch on a virtual thread of its own
 IOPath<List<User>> parallel = PathOps.parSequenceIO(fetches);
 ```
 
@@ -5656,11 +5659,10 @@ IOPath<Config> fastest = primary.race(backup);
 ```
 
 ~~~admonish warning title="Race Caveats"
-The losing computation is *not* cancelled: each side runs in a
-`CompletableFuture`, which cannot interrupt the work behind it, so the loser
-continues running in the background. Use `race` for idempotent operations
-where completing the loser is acceptable, or race `VTaskPath`s, whose `race`
-takes the first success and interrupts the other.
+`race` takes the first computation to finish, even when it fails. The loser is
+interrupted, and the race returns once it has stopped, so a loser that ignores
+interrupts holds the race until it finishes. `raceIO`, and a `VTaskPath`'s
+`race`, take the first success instead.
 ~~~
 
 ### raceIO for Multiple Competitors
@@ -5702,10 +5704,12 @@ bridge the empty case to a value with
 | A and B independent, need both | `parZipWith` |
 | 3-4 independent operations | `parZip3`, `parZip4` |
 | List of independent operations | `parSequenceIO` |
-| Want fastest of alternatives | `race`, `raceIO` |
+| Want the first to finish, even a failure | `race` |
+| Want the first success of alternatives | `raceIO` |
 
-The wrong choice doesn't break correctness, just performance. When in doubt,
-prefer sequential; parallelise when profiling shows it matters.
+A forked step sees no plain `ThreadLocal`, and the first failure interrupts the
+others partway through and stops any not yet started. When in doubt, prefer
+sequential; parallelise when profiling shows it matters.
 
 ---
 
@@ -5869,7 +5873,8 @@ The connection is acquired once; the query is retried within that connection.
 | Parallel binary | `parZipWith` | Two independent computations |
 | Parallel n-ary | `parZip3`, `parZip4` | 3-4 independent computations |
 | Parallel list | `parSequenceIO` | Dynamic number of computations |
-| First-to-finish | `race`, `raceIO` | Redundant sources, timeouts |
+| First to finish | `race` | Redundant sources, even a failure |
+| First success | `raceIO` | Redundant sources |
 | Retry with backoff | `RetryPolicy`, `withRetry` | Transient failures |
 
 These patterns are the fragments Stephenson described: individually useful,
@@ -7818,7 +7823,7 @@ When both fail, which failure arrives first depends on timing. `zipWith` runs th
 
 ## IOPath and IdPath
 
-IO computations can also be combined with `par()`. Execution is currently sequential, but the code documents the independence for future parallel IO support:
+IO computations can also be combined with `par()`, which runs them one after the other:
 
 <!-- verify -->
 ```java
@@ -7828,6 +7833,8 @@ IOPath<String> result =
 
 String value = result.unsafeRun();  // "hello world"
 ```
+
+To run `IOPath`s at once, use [`parZipWith`](advanced_topics.md#parzipwith-binary-parallelism) or `PathOps.parZip3`.
 
 IdPath uses `Id.of()` to wrap pure values; there is no effect to parallelise, but `par()` still expresses structural independence:
 
@@ -7858,7 +7865,7 @@ MaybePath<String> result =
 |-----------|-----------|
 | `VTaskPath` | True concurrency on virtual threads, whether `par()` opens the comprehension or comes later; the first failure cancels the others |
 | `VResultPath` | The same, with the first `Left` as the result |
-| `IOPath` | Sequential (applicative, not parallel) |
+| `IOPath` | Sequential (applicative, not parallel); `parZipWith` runs two at once |
 | `MaybePath`, `OptionalPath` | Sequential; short-circuits on Nothing/empty |
 | `EitherPath`, `TryPath` | Sequential; short-circuits on Left/Failure |
 | `NonDetPath` | Cartesian product (applicative semantics) |
@@ -11618,8 +11625,8 @@ What an operator's work sees of the request depends on the thread the work runs 
 | The work runs on | Operators | It sees |
 |---|---|---|
 | The thread that runs the path | `withRetry`, `withBulkhead`, `withTimeout` and `withCircuitBreaker`, on an `IOPath`, a `VTaskPath` or a `VResultPath` | Every binding on that thread, and its `ThreadLocal`s, such as the logging MDC |
-| A virtual thread that `Par` or `Scope` forks from it | `zipWith`, `zipWith3`, `parZipWith` and `race` on a `VTaskPath`; `ForPath.par` over `VTaskPath`s or `VResultPath`s, at the start of a comprehension or later in it; `VResultPath.allSucceed`, `allSucceedAccumulating` and `firstSuccess`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask` | That thread's bindings of [registered keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal` |
-| A thread that nothing carries the request to | `runAsync`; `detachOnCancel`; `parZipWith` and `race` on an `IOPath`; `PathOps.parSequenceIO`, `parZip3`, `parZip4` and `raceIO`; `CompletableFuturePath.supplyAsync` without an executor, and `supplyAsyncWithRetry` | No binding, and no plain `ThreadLocal` |
+| A virtual thread that `Par` or `Scope` forks from it | `zipWith`, `zipWith3`, `parZipWith` and `race` on a `VTaskPath`; `parZipWith` and `race` on an `IOPath`; `ForPath.par` over `VTaskPath`s or `VResultPath`s, at the start of a comprehension or later in it; `VResultPath.allSucceed`, `allSucceedAccumulating` and `firstSuccess`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar`, `raceVTask`, `parSequenceIO`, `parZip3`, `parZip4` and `raceIO` | That thread's bindings of [registered keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal` |
+| A thread that nothing carries the request to | `runAsync`; `detachOnCancel`; `CompletableFuturePath.supplyAsync` without an executor, and `supplyAsyncWithRetry` | No binding, and no plain `ThreadLocal` |
 
 Three cases differ from the table:
 
@@ -12137,7 +12144,7 @@ VTask<ValidationResult> validatePaymentMethod(Order order) {
 On an `IOPath`, a `VTaskPath` or a `VResultPath`, a retry, a bulkhead, a timeout and a circuit breaker run their work on the thread that runs the path, so they see its user too. When a controller returns a `VTaskPath` or a `VStreamPath`, the Spring Boot starter runs it on another thread and [carries the user onto it](context_request.md#a-controller-that-returns-a-path).
 
 ~~~admonish warning title="Threads that see no user"
-`runAsync`, `detachOnCancel`, an `IOPath`'s parallel operators and a `VStreamPath`'s `parEvalMapUnordered` run their work on a thread that nothing carries the keys to. [Integration with VTask and Scope](context_request.md#integration-with-vtask-and-scope) lists the Path operators, and [Which threads see a binding](../monads/context_scoped.md#which-threads-see-a-binding) the stream ones.
+`runAsync`, `detachOnCancel` and a `VStreamPath`'s `parEvalMapUnordered` run their work on a thread that nothing carries the keys to. [Integration with VTask and Scope](context_request.md#integration-with-vtask-and-scope) lists the Path operators, and [Which threads see a binding](../monads/context_scoped.md#which-threads-see-a-binding) the stream ones.
 
 A `requireRole` there fails with a `NoSuchElementException`, not an `UnauthorisedException`, so the call is refused with an error rather than a 403. Code that asks `isBound()` first gets no such warning: the [HTTP client](#token-propagation-to-downstream-services) sends no token, and the [audit log](#audit-logging-with-security-context) names the user `unknown`.
 ~~~

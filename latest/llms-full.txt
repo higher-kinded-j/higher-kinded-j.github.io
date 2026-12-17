@@ -3843,7 +3843,7 @@ IOPath<String> fetchB = Path.io(() -> callServiceB());
 // Run in parallel, combine results
 IOPath<String> combined = fetchA.parZipWith(fetchB, (a, b) -> a + b);
 
-// Race: first to complete wins
+// Race: first to complete wins, even a failure
 IOPath<String> fastest = fetchA.race(fetchB);
 
 // Run many in parallel
@@ -4382,7 +4382,7 @@ See [Benchmarks & Performance](../benchmarks.md) for full details, comparison be
 - [Structured Concurrency](../monads/vtask_scope.md) - Scope and ScopeJoiner for task coordination
 - [Resource Management](../monads/vtask_resource.md) - Bracket pattern for safe resource handling
 - [Shared State](../monads/vtask_shared_state.md) - `Ref`, `Promise` and `memoize()` for state that tasks share
-- [IOPath](path_io.md) - Platform thread-based effect path for single-threaded scenarios
+- [IOPath](path_io.md) - The synchronous effect path, run on the calling thread
 - [Composition Patterns](composition.md) - More composition techniques applicable to all Path types
 - [Patterns and Recipes](patterns.md) - Resilience and resource patterns
 ~~~
@@ -4765,8 +4765,10 @@ IOPath<Profile> sequential = fetchUser.zipWith(fetchPrefs, Profile::new);
 IOPath<Profile> parallel = fetchUser.parZipWith(fetchPrefs, Profile::new);
 ```
 
-The operations are the same; the execution strategy differs. Use `parZipWith`
-when you want to make the parallel intent explicit.
+The values are the same; the execution strategy differs. Use `parZipWith`
+when you want to make the parallel intent explicit. Each side runs on a virtual
+thread of its own, which sees the [registered context keys](../monads/context_scoped.md#a-key-of-your-own)
+and no plain `ThreadLocal`, and the first failure cancels the other.
 
 ### N-ary Parallel Composition
 
@@ -4827,8 +4829,9 @@ IOPath<Config> fastest = primary.race(backup);
 | List of independent operations | `parSequenceIO` |
 | Want fastest of alternatives | `race` |
 
-The wrong choice doesn't break correctness, just performance. When in doubt,
-prefer sequential; parallelise when profiling shows it matters.
+A forked step sees no plain `ThreadLocal`, and the first failure interrupts the
+others partway through and stops any not yet started. When in doubt, prefer
+sequential; parallelise when profiling shows it matters.
 
 ~~~admonish tip title="See Also"
 See [Advanced Effect Topics](advanced_topics.md) for comprehensive coverage of
@@ -6942,8 +6945,8 @@ IOPath<Report> report = PathOps.parZip4(
 );
 ```
 
-All operations start immediately and run concurrently. The result is available
-when all complete.
+All operations start immediately, each on a virtual thread of its own. The
+result is available when all complete, and the first failure cancels the others.
 
 ### parSequenceIO: List Parallelism
 
@@ -6958,7 +6961,7 @@ List<IOPath<User>> fetches = userIds.stream()
 // There is no sequential `sequenceIO`: an IOPath is a description, so running a
 // list of them one after another is a fold over `via`. What PathOps offers is
 // the parallel form.
-// Parallel: ~1 * fetchTime (with enough threads)
+// Parallel: ~1 * fetchTime, each fetch on a virtual thread of its own
 IOPath<List<User>> parallel = PathOps.parSequenceIO(fetches);
 ```
 
@@ -6985,11 +6988,10 @@ IOPath<Config> fastest = primary.race(backup);
 ```
 
 ~~~admonish warning title="Race Caveats"
-The losing computation is *not* cancelled: each side runs in a
-`CompletableFuture`, which cannot interrupt the work behind it, so the loser
-continues running in the background. Use `race` for idempotent operations
-where completing the loser is acceptable, or race `VTaskPath`s, whose `race`
-takes the first success and interrupts the other.
+`race` takes the first computation to finish, even when it fails. The loser is
+interrupted, and the race returns once it has stopped, so a loser that ignores
+interrupts holds the race until it finishes. `raceIO`, and a `VTaskPath`'s
+`race`, take the first success instead.
 ~~~
 
 ### raceIO for Multiple Competitors
@@ -7031,10 +7033,12 @@ bridge the empty case to a value with
 | A and B independent, need both | `parZipWith` |
 | 3-4 independent operations | `parZip3`, `parZip4` |
 | List of independent operations | `parSequenceIO` |
-| Want fastest of alternatives | `race`, `raceIO` |
+| Want the first to finish, even a failure | `race` |
+| Want the first success of alternatives | `raceIO` |
 
-The wrong choice doesn't break correctness, just performance. When in doubt,
-prefer sequential; parallelise when profiling shows it matters.
+A forked step sees no plain `ThreadLocal`, and the first failure interrupts the
+others partway through and stops any not yet started. When in doubt, prefer
+sequential; parallelise when profiling shows it matters.
 
 ---
 
@@ -7198,7 +7202,8 @@ The connection is acquired once; the query is retried within that connection.
 | Parallel binary | `parZipWith` | Two independent computations |
 | Parallel n-ary | `parZip3`, `parZip4` | 3-4 independent computations |
 | Parallel list | `parSequenceIO` | Dynamic number of computations |
-| First-to-finish | `race`, `raceIO` | Redundant sources, timeouts |
+| First to finish | `race` | Redundant sources, even a failure |
+| First success | `raceIO` | Redundant sources |
 | Retry with backoff | `RetryPolicy`, `withRetry` | Transient failures |
 
 These patterns are the fragments Stephenson described: individually useful,
@@ -9147,7 +9152,7 @@ When both fail, which failure arrives first depends on timing. `zipWith` runs th
 
 ## IOPath and IdPath
 
-IO computations can also be combined with `par()`. Execution is currently sequential, but the code documents the independence for future parallel IO support:
+IO computations can also be combined with `par()`, which runs them one after the other:
 
 <!-- verify -->
 ```java
@@ -9157,6 +9162,8 @@ IOPath<String> result =
 
 String value = result.unsafeRun();  // "hello world"
 ```
+
+To run `IOPath`s at once, use [`parZipWith`](advanced_topics.md#parzipwith-binary-parallelism) or `PathOps.parZip3`.
 
 IdPath uses `Id.of()` to wrap pure values; there is no effect to parallelise, but `par()` still expresses structural independence:
 
@@ -9187,7 +9194,7 @@ MaybePath<String> result =
 |-----------|-----------|
 | `VTaskPath` | True concurrency on virtual threads, whether `par()` opens the comprehension or comes later; the first failure cancels the others |
 | `VResultPath` | The same, with the first `Left` as the result |
-| `IOPath` | Sequential (applicative, not parallel) |
+| `IOPath` | Sequential (applicative, not parallel); `parZipWith` runs two at once |
 | `MaybePath`, `OptionalPath` | Sequential; short-circuits on Nothing/empty |
 | `EitherPath`, `TryPath` | Sequential; short-circuits on Left/Failure |
 | `NonDetPath` | Cartesian product (applicative semantics) |
@@ -12947,8 +12954,8 @@ What an operator's work sees of the request depends on the thread the work runs 
 | The work runs on | Operators | It sees |
 |---|---|---|
 | The thread that runs the path | `withRetry`, `withBulkhead`, `withTimeout` and `withCircuitBreaker`, on an `IOPath`, a `VTaskPath` or a `VResultPath` | Every binding on that thread, and its `ThreadLocal`s, such as the logging MDC |
-| A virtual thread that `Par` or `Scope` forks from it | `zipWith`, `zipWith3`, `parZipWith` and `race` on a `VTaskPath`; `ForPath.par` over `VTaskPath`s or `VResultPath`s, at the start of a comprehension or later in it; `VResultPath.allSucceed`, `allSucceedAccumulating` and `firstSuccess`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask` | That thread's bindings of [registered keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal` |
-| A thread that nothing carries the request to | `runAsync`; `detachOnCancel`; `parZipWith` and `race` on an `IOPath`; `PathOps.parSequenceIO`, `parZip3`, `parZip4` and `raceIO`; `CompletableFuturePath.supplyAsync` without an executor, and `supplyAsyncWithRetry` | No binding, and no plain `ThreadLocal` |
+| A virtual thread that `Par` or `Scope` forks from it | `zipWith`, `zipWith3`, `parZipWith` and `race` on a `VTaskPath`; `parZipWith` and `race` on an `IOPath`; `ForPath.par` over `VTaskPath`s or `VResultPath`s, at the start of a comprehension or later in it; `VResultPath.allSucceed`, `allSucceedAccumulating` and `firstSuccess`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar`, `raceVTask`, `parSequenceIO`, `parZip3`, `parZip4` and `raceIO` | That thread's bindings of [registered keys](../monads/context_scoped.md#a-key-of-your-own), and no plain `ThreadLocal` |
+| A thread that nothing carries the request to | `runAsync`; `detachOnCancel`; `CompletableFuturePath.supplyAsync` without an executor, and `supplyAsyncWithRetry` | No binding, and no plain `ThreadLocal` |
 
 Three cases differ from the table:
 
@@ -13466,7 +13473,7 @@ VTask<ValidationResult> validatePaymentMethod(Order order) {
 On an `IOPath`, a `VTaskPath` or a `VResultPath`, a retry, a bulkhead, a timeout and a circuit breaker run their work on the thread that runs the path, so they see its user too. When a controller returns a `VTaskPath` or a `VStreamPath`, the Spring Boot starter runs it on another thread and [carries the user onto it](context_request.md#a-controller-that-returns-a-path).
 
 ~~~admonish warning title="Threads that see no user"
-`runAsync`, `detachOnCancel`, an `IOPath`'s parallel operators and a `VStreamPath`'s `parEvalMapUnordered` run their work on a thread that nothing carries the keys to. [Integration with VTask and Scope](context_request.md#integration-with-vtask-and-scope) lists the Path operators, and [Which threads see a binding](../monads/context_scoped.md#which-threads-see-a-binding) the stream ones.
+`runAsync`, `detachOnCancel` and a `VStreamPath`'s `parEvalMapUnordered` run their work on a thread that nothing carries the keys to. [Integration with VTask and Scope](context_request.md#integration-with-vtask-and-scope) lists the Path operators, and [Which threads see a binding](../monads/context_scoped.md#which-threads-see-a-binding) the stream ones.
 
 A `requireRole` there fails with a `NoSuchElementException`, not an `UnauthorisedException`, so the call is refused with an error rather than a 403. Code that asks `isBound()` first gets no such warning: the [HTTP client](#token-propagation-to-downstream-services) sends no token, and the [audit log](#audit-logging-with-security-context) names the user `unknown`.
 ~~~
@@ -79823,9 +79830,9 @@ The diagram shows the binding of a registered key, `TRACE_ID`, reaching every ta
 | `Par`: `map2`, `map3`, `map4`, `zip`, `zip3`, `all`, `traverse`, `race` | Those of registered keys |
 | `Scope`: `allSucceed`, `anySucceed`, `firstComplete`, `accumulating`, then `join`, with or without the scope's own `timeout` | Those of registered keys |
 | `VStreamPar.parEvalMap` | Those of registered keys |
-| `VTaskPath.zipWith`, `zipWith3`, `parZipWith` and `race`, and `ForPath.par` over `VTaskPath`s or `VResultPath`s, wherever it comes in the comprehension | Those of registered keys: each runs through `Par` |
+| `VTaskPath.zipWith`, `zipWith3`, `parZipWith` and `race`; `IOPath.parZipWith` and `race`; and `ForPath.par` over `VTaskPath`s or `VResultPath`s, wherever it comes in the comprehension | Those of registered keys: each runs through `Par` or `Scope` |
 | A `VTaskPath` or `VStreamPath` a Spring controller returns | Those of registered keys: the [Spring Boot starter](../spring/spring_boot_integration.md#the-requests-context) carries them onto the thread it runs the path on |
-| A `TraversalPath`'s `traverseWith`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar` and `raceVTask`; `VResultPath.firstSuccess`, `allSucceed` and `allSucceedAccumulating` | Those of registered keys: each runs through `Par` or `Scope` |
+| A `TraversalPath`'s `traverseWith`; `PathOps.sequenceVTaskPar`, `traverseVTaskPar`, `raceVTask`, `parSequenceIO`, `parZip3`, `parZip4` and `raceIO`; `VResultPath.firstSuccess`, `allSucceed` and `allSucceedAccumulating` | Those of registered keys: each runs through `Par` or `Scope` |
 | A `FocusPath`'s or `AffinePath`'s `traverseWith` | Yes: it forks nothing, so the returned task runs on the thread that runs it |
 | `VTask.timeout` | Yes: it runs its task on the thread that runs the timeout |
 | `VTaskPath.timeout` and `withTimeout`, and `Resilience.builder(task).withTimeout(duration)` | Yes: they run the task through `VTask.timeout` |
@@ -79833,7 +79840,7 @@ The diagram shows the binding of a registered key, `TRACE_ID`, reaching every ta
 | `detachOnCancel` and `runAsync` | No: each runs its task on a thread of its own, which may outlive the caller |
 | `VStreamPar.parEvalMapUnordered` | No: it runs its tasks, and reads the source, on threads of its own |
 | `VStreamPar.merge` of two or more streams | No: it reads each stream on a thread of its own |
-| `IOPath.parZipWith` and `race`, and `CompletableFuturePath.supplyAsync` without an executor | No: they run on the JVM's common pool. [RequestContext Patterns](../effect/context_request.md#integration-with-vtask-and-scope) lists these with the other Path operators |
+| `CompletableFuturePath.supplyAsync` without an executor | No: it runs on the JVM's common pool. [RequestContext Patterns](../effect/context_request.md#integration-with-vtask-and-scope) lists it with the other Path operators |
 
 ### A key of your own {#a-key-of-your-own}
 
@@ -106527,6 +106534,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **`ForPath` takes a `VResultPath`, and its `par` runs calls with typed errors at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)). `ForPath.from(path)` keeps every value in scope for later steps. `ForPath.par(a, b)` runs two calls on virtual threads of their own, and the first `Left` or exception cancels the other. `VResultPath.zipWith` still runs them in order. See [VResultPath: Typed Errors, Run at Once](../effect/forpath_par.md#vresultpath-typed-errors-run-at-once).
 - **A `par` step later in a `VTaskPath` comprehension runs its paths at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), as `ForPath.par` at the start of one does. See [What a running program can notice](#runtime-changes).
 - **`Par.map4` runs four tasks at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), as `map2` and `map3` do, and the first failure cancels the other three.
+- **`IOPath`'s parallel operators run each path on a virtual thread, and cancel the paths they no longer need** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)). `parZipWith`, `race`, `PathOps.parSequenceIO`, `parZip3`, `parZip4` and `raceIO` ran on the JVM's common pool, so blocking work queued behind its few threads, and a path saw no request context. See [What a running program can notice](#runtime-changes).
 
 ---
 
@@ -106615,7 +106623,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **A failed `@Valid` request answers 422, not 400** ([#801](https://github.com/higher-kinded-j/higher-kinded-j/issues/801)). With Bean Validation on the classpath, a handler that writes a body answers with the located 422. So does a `@Validated` controller's constrained parameter, which got Spring's 500. Your own `@ExceptionHandler` still wins. Set `hkj.web.bean-validation-bridge-enabled: false` to keep Spring's answer, or expect 422 in a test.
 - **A `@Controller` method returning `Either<E, String>` renders a view** ([#801](https://github.com/higher-kinded-j/higher-kinded-j/issues/801)). With no `@ResponseBody`, the string in an `Either` or an `EitherPath` is a view name, as Spring treats a returned `String`, where it used to be written as JSON. Add `@ResponseBody`, or use `@RestController`, to keep the JSON.
 - **`IOPath.map` and `IOPath.peek` refuse a null from an `IO` written by hand** ([#1737](https://github.com/higher-kinded-j/higher-kinded-j/issues/1737)). The function used to be given the null. Now the step fails with the message `unsafeRun()` gives, as `via` and `then` already did. Only an `IO` written as a lambda that returns null, wrapped with `Path.ioPath`, can notice.
-- **The parallel and race helpers on `IOPath` and `PathOps` report an interrupt as `withTimeout` does** ([#1462](https://github.com/higher-kinded-j/higher-kinded-j/issues/1462)). `parZipWith`, `race`, `parSequenceIO`, `parZip3`, `parZip4` and `raceIO` threw a plain `RuntimeException`. They now throw a `VTaskExecutionException` with the same message, whose cause is the `InterruptedException`, so a `VStream`'s `recover` lets it through. Catching `RuntimeException` still catches it.
+- **The parallel and race helpers on `IOPath` and `PathOps` report an interrupt as `withTimeout` does** ([#1462](https://github.com/higher-kinded-j/higher-kinded-j/issues/1462)). `parZipWith`, `race`, `parSequenceIO`, `parZip3`, `parZip4` and `raceIO` threw a plain `RuntimeException`. They now throw a `VTaskExecutionException` whose cause is the `InterruptedException`, so a `VStream`'s `recover` lets it through. Catching `RuntimeException` still catches it. Its message is the `InterruptedException`'s `toString()`, such as `java.lang.InterruptedException`.
 - **A `Lazy` whose run was cancelled tries its work again** ([#1677](https://github.com/higher-kinded-j/higher-kinded-j/issues/1677)). An `InterruptedException`, one wrapped in another exception, or any failure while the thread is interrupted is still thrown, but leaves the `Lazy` unevaluated. Before, every later `force()` threw it. Work that always fails this way now runs again on each `force()`. A `LazyPath` does the same.
 - **A recovery no longer sees an interrupt** ([#1889](https://github.com/higher-kinded-j/higher-kinded-j/pull/1889)). A `recover`, `handleError`, `catching` or `asMaybe` used to turn a cancelled run into a value. Now the cancellation reaches the caller, with the interrupt status set. To see one as a value, use `runSafe()` or `asTry()`; to clean up, use `guarantee` or a `Resource`. A stopped retry's `RetryExhaustedException` is recovered as before.
 - **Where the library wraps an interrupt, it uses `VTaskExecutionException`** ([#1889](https://github.com/higher-kinded-j/higher-kinded-j/pull/1889)). `Retry.execute`, an `IOPath` resource whose `close()` is interrupted, and `LazyPath.get()` threw a plain `RuntimeException` around the `InterruptedException`, and `CompletableFuturePath.join(Duration)` a `CompletionException`. Catching `RuntimeException` still catches it. `PathOps.firstVTaskSuccess` fails with the last path's own exception, a checked one included, where it wrapped a checked one, and stops at an interrupt.
@@ -106637,6 +106645,12 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **A `SagaError` names a `SagaBuilder` step whose function throws, or returns null, by the step's own name** ([#1926](https://github.com/higher-kinded-j/higher-kinded-j/issues/1926)). `failedStep()` was the step's place, such as `step-2`. The `NullPointerException` for a null now says `action must not return null`.
 - **A `par` step later in a `VTaskPath` comprehension runs its paths at once, each on a virtual thread** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)). It ran them in turn, so a failure stopped the rest. Now a path can act when another fails, unless it has not started. Which failure you see depends on timing. Bind a path that must wait for another with `from`.
 - **A path in a later `VTaskPath` `par` step sees only [registered](../monads/context_scoped.md#a-key-of-your-own) `ScopedValue` keys** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), not a plain `ThreadLocal` the caller set, such as the logging MDC or Spring's `@Transactional` transaction. Bind it with `from` to keep it on the calling thread.
+- **`IOPath.parZipWith` and `race`, and `PathOps.parSequenceIO`, `parZip3`, `parZip4` and `raceIO`, run each path on a virtual thread of its own** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)), not on the JVM's common pool. No pool bounds how many run together; `withBulkhead` does. A path sees the [registered](../monads/context_scoped.md#a-key-of-your-own) `ScopedValue` keys and copies of `InheritableThreadLocal` values, but no plain `ThreadLocal`.
+- **In `parZipWith`, `parSequenceIO`, `parZip3` and `parZip4`, the first failure cancels the other paths** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)), and is thrown once they have stopped. A path not yet started never starts. The others ran on, and the failure thrown was the first in argument order; now it is the first to arrive. An interrupt of the caller cancels them too.
+- **`IOPath.race` and `raceIO` interrupt the paths that lose** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)), where they left them running. `race` still takes the first path to finish, even a failure.
+- **These operators wait for the paths they cancel to stop** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)). A path that ignores interrupts now holds the result back, even under `withTimeout`, which returned at once and left it running. An interrupt during this wait stays set, and the result stands. `detachOnCancel()` lets the caller go on, but the paths then see none of its [bindings](../monads/context_scoped.md#onto-a-thread-that-sees-none).
+- **`raceIO` throws the first failure when every path fails** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)), as `raceVTask` does. It threw the last.
+- **`IOPath`'s parallel operators throw an `Error` from a path as it is, and wrap a checked exception in `VTaskExecutionException`** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)). They wrapped both in a plain `RuntimeException`, so `runSafe()` caught the `Error`; now it lets it through, as it does for any other path.
 
 ### What stops a build that compiled {#build-changes}
 
