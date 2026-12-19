@@ -43,10 +43,11 @@ A category that holds its sub-categories is the nested shape:
 
 ``` java
 @GenerateLenses
+@GenerateTraversals
 public record CategoryNode(String name, List<CategoryNode> children) {}
 ```
 
-Give `nested` the lens onto a node's children, and it returns a traversal over the node and every descendant. Compose it with a lens onto another component, here the name, to read or rewrite that component across the whole tree:
+`CategoryNodeTraversals.children()` visits the immediate children. `CategoryNodeTraversals.childrenNested()` visits the root and every descendant. The processor builds the lens for `TreeTraversals.nested` itself. Here we use `@GenerateLenses` for the name so we can read or rewrite it across the whole tree:
 
 ``` java
     CategoryNode catalogue =
@@ -61,7 +62,7 @@ Give `nested` the lens onto a node's children, and it returns a traversal over t
                 new CategoryNode("home", List.of(new CategoryNode("lighting", List.of())))));
 
     Traversal<CategoryNode, String> everyName =
-        TreeTraversals.nested(CategoryNodeLenses.children()).andThen(CategoryNodeLenses.name());
+        CategoryNodeTraversals.childrenNested().andThen(CategoryNodeLenses.name());
 
     List<String> names = Traversals.getAll(everyName, catalogue);
     // all, garden, tools, seeds, home, lighting: a parent before its children
@@ -79,7 +80,7 @@ The compiler accepts a function that prunes or adds children, and `nested` repla
     // the function empties each node's children, and nested puts the walked children back
     CategoryNode unchanged =
         Traversals.modify(
-            TreeTraversals.nested(CategoryNodeLenses.children()),
+            CategoryNodeTraversals.childrenNested(),
             node -> new CategoryNode(node.name(), List.of()),
             catalogue);
 ```

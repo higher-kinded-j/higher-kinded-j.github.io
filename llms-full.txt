@@ -27716,6 +27716,10 @@ The library provides a rich set of tools for creating `Traversal` instances, fou
 
 * **`@GenerateTraversals`**: Annotating a record generates a `Traversal` for every component whose container a generator recognises: `List`, `Set`, `Collection`, `Map` (its values), `Optional` and arrays from the JDK; `Maybe`, `Either`, `Try` and `Validated` from HKJ; and the third-party collections the [generator plugins](../tooling/generator_plugins.md) cover. A component that holds elements but reaches no traversal (a `Deque`, a `SortedMap`, a raw `List`) is reported as a compile-time **note** where it is declared, because the generated class compiles perfectly well without the method and the gap would otherwise be found at the call site. A component that is not a container at all is passed over silently.
 
+A record with a list of its own type also gets a [whole-tree traversal](tree_traversals.md#a-tree-nested-in-a-record). For each such component, `@GenerateTraversals` appends `Nested` to its name. For example, `children()` visits the immediate children, while `childrenNested()` starts at the root and visits every descendant, parents first. You need no extra annotation.
+
+The type must match exactly. In `Node<T>`, `List<Node<T>>` qualifies, but `List<Node<String>>`, `List<? extends Node<T>>` and other containers do not. If the list is nullable or another factory takes the name, the processor skips only the extra method and explains why in a note. Use an empty list for leaves. For a taken name, call `TreeTraversals.nested` with a lens onto the list.
+
 **Standard Container Traversals:**
 
 | Method | Container Type | Description |
@@ -33806,10 +33810,11 @@ A category that holds its sub-categories is the nested shape:
 
 ``` java
 @GenerateLenses
+@GenerateTraversals
 public record CategoryNode(String name, List<CategoryNode> children) {}
 ```
 
-Give `nested` the lens onto a node's children, and it returns a traversal over the node and every descendant. Compose it with a lens onto another component, here the name, to read or rewrite that component across the whole tree:
+`CategoryNodeTraversals.children()` visits the immediate children. `CategoryNodeTraversals.childrenNested()` visits the root and every descendant. The processor builds the lens for `TreeTraversals.nested` itself. Here we use `@GenerateLenses` for the name so we can read or rewrite it across the whole tree:
 
 ``` java
     CategoryNode catalogue =
@@ -33824,7 +33829,7 @@ Give `nested` the lens onto a node's children, and it returns a traversal over t
                 new CategoryNode("home", List.of(new CategoryNode("lighting", List.of())))));
 
     Traversal<CategoryNode, String> everyName =
-        TreeTraversals.nested(CategoryNodeLenses.children()).andThen(CategoryNodeLenses.name());
+        CategoryNodeTraversals.childrenNested().andThen(CategoryNodeLenses.name());
 
     List<String> names = Traversals.getAll(everyName, catalogue);
     // all, garden, tools, seeds, home, lighting: a parent before its children
@@ -33842,7 +33847,7 @@ The compiler accepts a function that prunes or adds children, and `nested` repla
     // the function empties each node's children, and nested puts the walked children back
     CategoryNode unchanged =
         Traversals.modify(
-            TreeTraversals.nested(CategoryNodeLenses.children()),
+            CategoryNodeTraversals.childrenNested(),
             node -> new CategoryNode(node.name(), List.of()),
             catalogue);
 ```
@@ -47003,6 +47008,7 @@ Rows below and headings on the page say which, wherever it is not an error.
 | [`changes nothing, because`](#generatefocus-field-list-unread) | **Warning.** A field list the record's other settings never read |
 | [`is widened without it`, `holds no container widenFields widens`](#generatefocus-widenfields-cannot-widen) | **Warning.** A `widenFields` name whose path widening cannot change |
 | [`no traversal was generated for component`](#generatetraversals-no-traversal-was-generated-for-component-xy-of-type-dequet-a-note) | **Note.** `@GenerateTraversals` found no generator for a container |
+| [`no whole-tree traversal was generated for component`](#no-whole-tree-traversal) | **Note.** The list keeps its immediate traversal but gets no whole-tree factory |
 | [`Multiple TraversableGenerator SPI providers with equal priority`](#multiple-traversablegenerator-spi-providers-with-equal-priority-n-support-type-x-a-warning) | **Warning.** Two generators claim one type and neither outranks the other |
 | [`A TraversableGenerator plugin on the annotation processor path cannot be loaded`](#traversablegenerator-plugin-cannot-be-loaded) | A plugin on the annotation processor path is missing a class or was built for an earlier hkj-processor, or a jar there cannot be read |
 | [`implements no form of generateModifyF`](#traversablegenerator-plugin-implements-no-form-of-generatemodifyf) | A plugin on the annotation processor path has no traversal body to write |
@@ -47880,6 +47886,30 @@ It is a note rather than a warning on purpose. `@GenerateTraversals` has no per-
 ```java
 @GenerateTraversals
 record Backlog(Deque<String> queue) {}
+```
+~~~
+
+### "@GenerateTraversals: no whole-tree traversal was generated for component 'Node.children'" (a note) {#no-whole-tree-traversal}
+
+`children()` still visits the immediate children. The note says why the processor skipped the [whole-tree traversal](tree_traversals.md#a-tree-nested-in-a-record).
+
+**Fix.** Follow the reason in the note.
+
+| Reason | Remedy |
+|---|---|
+| The list may be null. | Use a non-null `List` and represent leaves with an empty list. |
+| The method `childrenNested()` is already generated. | Call `TreeTraversals.nested` with a lens for `children`. |
+| `TreeTraversals` is missing from the compilation classpath. | Use a version of `hkj-core` that includes `TreeTraversals`. Put it on the classpath of the code you compile. |
+
+~~~admonish note title="Why" collapsible=true
+The lens needs a list at every node. The processor keeps existing factory names and only emits a call to `TreeTraversals` if the compiler can see it.
+~~~
+
+~~~admonish example title="A declaration that draws it" collapsible=true
+<!-- verify:reports "no whole-tree traversal was generated for component" -->
+```java
+@GenerateTraversals
+record Node(List<Node> children, List<String> childrenNested) {}
 ```
 ~~~
 
@@ -106631,6 +106661,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 
 ## Optics {#optics}
 
+- **`@GenerateTraversals` visits [a whole tree](../optics/tree_traversals.md#a-tree-nested-in-a-record)** ([#1852](https://github.com/higher-kinded-j/higher-kinded-j/issues/1852)). A non-null `List<Node>` named `children` on `Node` gains `childrenNested()` alongside `children()`. The new method needs `TreeTraversals` from `hkj-core` 0.7.0.
 - **A record with a wildcard component that Focus can widen, such as `List<? extends Address>`, gets Focus code that compiles on JDK 27** ([#1908](https://github.com/higher-kinded-j/higher-kinded-j/issues/1908)). JDK 27's `javac` kept a capture of the wildcard in the generated lens, and refused the call that followed. The lens now names its type, as it did for a nullable type variable.
 - **A generator plugin that fails to link against this `hkj-processor` is reported as one that does not link on JDK 27** ([#1908](https://github.com/higher-kinded-j/higher-kinded-j/issues/1908)). JDK 27 wraps the linkage error, so the plugin used to get the message for a plain load failure. A plugin built against an earlier release that still links is unaffected.
 - **A sorted map with a wildcard key gets its traversal again** ([#1452](https://github.com/higher-kinded-j/higher-kinded-j/issues/1452)). Generated `PSortedMap` traversals keep the original keys and comparator while updating values. Wildcard sorted-set elements and Focus widening of wildcard components are still refused.
@@ -106745,6 +106776,8 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 ## Upgrading from 0.6.0 {#upgrading}
 
 ### Before you upgrade {#before-you-upgrade}
+
+- Keep `hkj-processor` and `hkj-core` on the same version for whole-tree traversals. If the compiler cannot find `TreeTraversals`, the processor keeps the existing methods and reports the missing factory in a note.
 
 ### What a running program can notice {#runtime-changes}
 
