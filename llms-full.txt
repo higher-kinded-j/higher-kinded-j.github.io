@@ -2242,8 +2242,8 @@ String city = findUser(id)
 
 <!-- verify -->
 ```java
-String city = Path.maybe(Maybe.fromOptional(findUser(id)))
-    .via(user -> Path.maybe(Maybe.fromOptional(findAddress(user))))
+String city = Path.maybe(findUser(id))
+    .via(user -> Path.maybe(findAddress(user)))
     .map(Address::city)
     .run()
     .orElse("Unknown");
@@ -2257,9 +2257,9 @@ String city = Path.maybe(Maybe.fromOptional(findUser(id)))
 ```java
 // Seamless transition from MaybePath to EitherPath
 Either<AppError, String> city =
-    Path.maybe(Maybe.fromOptional(findUser(id)))
+    Path.maybe(findUser(id))
         .<AppError>toEitherPath(new AppError.UserNotFound(id))
-        .via(user -> Path.maybe(Maybe.fromOptional(findAddress(user)))
+        .via(user -> Path.maybe(findAddress(user))
             .<AppError>toEitherPath(new AppError.NoAddress(user.id())))
         .map(Address::city)
         .run();
@@ -2854,6 +2854,9 @@ MaybePath<String> nothing = Path.nothing();
 
 // From existing Maybe
 MaybePath<User> user = Path.maybe(repository.findById(id));
+
+// From an Optional (empty becomes Nothing)
+MaybePath<User> found = Path.maybe(jpaUsers.findById(id));
 
 // From nullable (null becomes Nothing)
 MaybePath<String> fromNullable = Path.maybe(possiblyNull);
@@ -15509,7 +15512,7 @@ public class ModernWrapper {
     }
 
     public MaybePath<User> findUser(String id) {
-        return Path.maybe(Maybe.fromOptional(modern.findUser(id)));
+        return Path.maybe(modern.findUser(id));
     }
 }
 ```
@@ -18877,8 +18880,8 @@ Java's type inference works well for most Effect Path usage, but generic-heavy c
 - When to reach for `map` rather than `via`, and how to unblock a lambda javac cannot infer
 ~~~
 
-~~~admonish warning title="§2 to §5 are javac errors"
-- **§2 to §5 stop the build.** The message is quoted in each section. With the build plugin, the HKJ checker adds a line beside javac's for §2 and §5, and for a lambda in §3, that names the fix. See [Compile-Time Checks](../tooling/compile_checks.md).
+~~~admonish warning title="§2 to §5 and §7 are javac errors"
+- **§2 to §5 and §7 stop the build.** The message is quoted in each section. With the build plugin, the HKJ checker adds a line beside javac's for §2 and §5, and for a lambda in §3, that names the fix. See [Compile-Time Checks](../tooling/compile_checks.md).
 - **§6 compiles, and the HKJ checker warns.** With the build plugin, a `map` whose function returns a Path draws a warning.
 - **§1 compiles, and nothing reports it.** `E` becomes `Object` and stays there, until a chain typed on a real error rejects it.
 
@@ -18901,6 +18904,8 @@ The silent case carries a snippet the book's build compiles, asserting that it s
 | [`Chainable<? extends EitherPath<? extends UserNotFound,?>,B>`, naming one variant](#a-chain-typed-on-one-variant) | The chain is typed on one variant of the error | javac, and the `error-type-mismatch` note |
 | [`inference variable E has incompatible bounds`](#a-chain-typed-on-one-variant) | The same, where the step's error is inferred too | javac, and the `error-type-mismatch` note |
 | [`map() here nests the effect`](#map-nests-effect) | The function passed to `map` returns a Path | The HKJ checker's `map-nests-effect` warning |
+| [`inference variable A has incompatible equality constraints`, naming an `Optional`](#path-maybe-optional) | `Path.maybe` unwraps an `Optional`; the code expects it wrapped | javac |
+| [`reference to maybe is ambiguous`](#path-maybe-optional) | A bare `null` could be a `Maybe` or an `Optional` | javac |
 | [`is built but never used`](capabilities.md#discarded-effect) | A deferred Path or a `VTask` is never run | The HKJ checker's `discarded-effect` error |
 
 Who speaks depends on the mistake:
@@ -18908,10 +18913,10 @@ Who speaks depends on the mistake:
 ```mermaid
 flowchart TD
     accTitle: Who speaks when a Path chain is wrong
-    accDescr: If javac rejects the chain, the build stops, as in sections 2 to 5, and the HKJ checker names the fix for sections 2 and 5 and for a lambda in section 3. If javac accepts it, the HKJ checker warns about a map that nests a Path, as in section 6, and nothing says a word about the rest, as in section 1.
+    accDescr: If javac rejects the chain, the build stops, as in sections 2 to 5 and section 7, and the HKJ checker names the fix for sections 2 and 5 and for a lambda in section 3. If javac accepts it, the HKJ checker warns about a map that nests a Path, as in section 6, and nothing says a word about the rest, as in section 1.
     C["Your Path chain"]
     J{"Does javac<br/>reject it?"}
-    JE["Build stops: §2 to §5<br/>the HKJ checker names the fix<br/>for §2, §5 and a lambda in §3"]
+    JE["Build stops: §2 to §5, §7<br/>the HKJ checker names the fix<br/>for §2, §5 and a lambda in §3"]
     K{"Does the HKJ<br/>checker see it?"}
     W["A warning names the fix: §6"]
     N["Nothing says a word: §1"]
@@ -18932,7 +18937,7 @@ flowchart TD
     class N missed
 ```
 
-In words: javac stops §2 to §5, the HKJ checker warns about §6, and nothing reports §1. A deferred Path that is built and dropped is on [Capability Interfaces](capabilities.md#discarded-effect).
+In words: javac stops §2 to §5 and §7, the HKJ checker warns about §6, and nothing reports §1. A deferred Path that is built and dropped is on [Capability Interfaces](capabilities.md#discarded-effect).
 
 ---
 
@@ -19372,8 +19377,43 @@ For a nest you mean, `@SuppressWarnings("map-nests-effect")` on the declaration 
 
 ---
 
+## 7. `Path.maybe` given an `Optional` {#path-maybe-optional}
+
+**A javac error.** `Path.maybe(optional)` gives a `MaybePath` of the value: a present `Optional` becomes `Just`, and an empty one `Nothing`. Before 0.7.0 it wrapped the `Optional` itself, so code written then for a `MaybePath<Optional<User>>` no longer compiles. A chain that never reads the value as an `Optional` still compiles, and now sees `Nothing` for an empty one.
+
+**The error:**
+
+```
+error: incompatible types: inference variable A has incompatible equality constraints Optional<User>,User
+```
+
+**The trigger:**
+
+<!-- verify:rejects "incompatible equality constraints" -->
+```java
+Optional<User> row = Optional.empty();
+MaybePath<Optional<User>> wrapped = Path.maybe(row);
+```
+
+Where the result went into a `var`, the error comes a step later, from code that still treats the value as an `Optional`. A call such as `isPresent()` gives `cannot find symbol`. A `Maybe.fromOptional` inside the chain gives `User cannot be converted to Optional<T#1>`.
+
+**The fix:** take the value, and drop the unwrapping the chain did for itself:
+
+<!-- verify -->
+```java
+Optional<User> row = Optional.empty();
+MaybePath<User> found = Path.maybe(row);
+```
+
+To keep the `Optional` as the value, which is rarely what a lookup wants, say so with `Path.just(row)`. A null `Optional`, which used to become `Nothing`, is refused with a `NullPointerException`.
+
+`Path.maybe(null)` no longer compiles either: javac reports `reference to maybe is ambiguous`, since a bare `null` could be a `Maybe` or an `Optional`. It used to throw a `NullPointerException` when it ran. Write `Path.nothing()`.
+
+---
+
 ~~~admonish info title="Key Takeaways"
-* **§2 to §5 are javac errors.** The build plugin's checker adds a line beside javac's that names the fix.
+* **§2 to §5 and §7 are javac errors.** For §2, §3 and §5 the build plugin's checker adds a line beside javac's that names the fix.
+* **`Path.maybe` unwraps an `Optional`.** Write `Path.just(optional)` to keep it as the value.
 * **Pin `E` at the source.** `Path.<E, A>right(...)` costs nothing at runtime and stops `Object` leaking into an error type.
 * **A step must be the chain's own kind of Path.** Convert at the boundary with `toEitherPath` or `toMaybePath`.
 * **`map` transforms, `via` chains.** A function returning a plain value belongs in `map`; one returning a Path belongs in `via`, and the HKJ checker warns about a `map` given one.
@@ -75586,7 +75626,7 @@ Among the library's types that can fail, only `Maybe` has `stream()`, as `Option
 
 ## On a `MaybePath` {#on-a-maybepath}
 
-Application code can hold the same chain on a [`MaybePath`](../effect/path_maybe.md). `Path.maybe` takes a `Maybe`, or a value that may be `null`, `via` chains the next lookup, and `getOrElse` reads it. These are the extra imports:
+Application code can hold the same chain on a [`MaybePath`](../effect/path_maybe.md). `Path.maybe` takes a `Maybe`, an `Optional`, or a value that may be `null`, `via` chains the next lookup, and `getOrElse` reads it. These are the extra imports:
 
 <!-- verify -->
 ```java
@@ -90198,6 +90238,7 @@ String url = workflow.runWithSync(config);
 | `Path.just(a)` | `MaybePath<A>` | Present value |
 | `Path.nothing()` | `MaybePath<A>` | Absent value |
 | `Path.maybe(nullable)` | `MaybePath<A>` | From nullable |
+| `Path.maybe(optional)` | `MaybePath<A>` | From an `Optional` |
 | `Path.right(a)` | `EitherPath<E, A>` | Success |
 | `Path.left(e)` | `EitherPath<E, A>` | Failure |
 | `Path.either(either)` | `EitherPath<E, A>` | From an existing Either |
@@ -90305,6 +90346,7 @@ A single-page reference for the Effect Path API. Two columns: how we wrote it be
 | The shape we have | The Path we want | Factory |
 |--------------------|------------------|---------|
 | A value that may be `null` | `MaybePath<A>` | `Path.maybe(nullable)` |
+| An `Optional` | `MaybePath<A>` | `Path.maybe(optional)` |
 | A value we know is present | `MaybePath<A>` | `Path.just(value)` |
 | Explicit absence | `MaybePath<A>` | `Path.nothing()` |
 | A value or a typed error | `EitherPath<E, A>` | `Path.right(v)` / `Path.left(e)` / `Path.either(either)` |
@@ -104763,7 +104805,7 @@ record ReadLine<A>(Function<String, A> k) implements ConsoleOp<A> {
 
 **Definition:** A path over `Maybe<A>` for a value that may be absent. Absence is its only failure, so it has no error value, and `run()` returns the `Maybe`. `mapError` returns an `EitherPath`.
 
-**Factories:** `Path.just(value)`, `Path.nothing()`, and `Path.maybe(value)` for either a nullable value or an existing `Maybe`.
+**Factories:** `Path.just(value)`, `Path.nothing()`, and `Path.maybe(value)` for a nullable value, an `Optional` or an existing `Maybe`.
 
 **Related:** [MaybePath documentation](../effect/path_maybe.md), [Path](#path), [Maybe](data-effects.md#maybe), [OptionalPath](#optionalpath), [EitherPath](#eitherpath)
 
@@ -104805,6 +104847,7 @@ Optional<String> value = name.run();
 ```java
 // Maybe paths
 Path.maybe(nullableValue)           // Wrap nullable, null becomes Nothing
+Path.maybe(optionalValue)           // Unwrap an Optional, empty becomes Nothing
 Path.just(nonNullValue)             // Wrap known-present value
 Path.nothing()                      // Empty MaybePath
 
@@ -106723,6 +106766,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **A `par` step later in a `VTaskPath` comprehension runs its paths at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), as `ForPath.par` at the start of one does. See [What a running program can notice](#runtime-changes).
 - **`Par.map4` runs four tasks at once** ([#1936](https://github.com/higher-kinded-j/higher-kinded-j/pull/1936)), as `map2` and `map3` do, and the first failure cancels the other three.
 - **`IOPath`'s parallel operators run each path on a virtual thread, and cancel the paths they no longer need** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)). `parZipWith`, `race`, `PathOps.parSequenceIO`, `parZip3`, `parZip4` and `raceIO` ran on the JVM's common pool, so blocking work queued behind its few threads, and a path saw no request context. See [What a running program can notice](#runtime-changes).
+- **`Path.maybe` takes an `Optional`** ([#1963](https://github.com/higher-kinded-j/higher-kinded-j/pull/1963)). `Path.maybe(repository.findById(id))` gives a `MaybePath<User>` when the lookup returns an `Optional<User>`: an empty one becomes `Nothing`. See [Creation](../effect/path_maybe.md#creation), and [What a running program can notice](#runtime-changes) for code that passed one before.
 
 ---
 
@@ -106847,6 +106891,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 - **`IOPath.race` takes the first path to succeed** ([#1960](https://github.com/higher-kinded-j/higher-kinded-j/pull/1960)), as `raceIO` and `VTaskPath.race` do. It took the first to finish, even a failure. Now a failure, even an `Error`, leaves the race to the other path, and if both fail, the first is thrown. A timer path that throws sets no time limit: use `withTimeout`. [`Scope.firstComplete()`](../monads/vtask_scope.md#choosing-a-joiner) keeps the old rule.
 - **`IOPath`'s parallel operators throw an `Error` from a path as it is, and wrap a checked exception in `VTaskExecutionException`** ([#1940](https://github.com/higher-kinded-j/higher-kinded-j/pull/1940)). They wrapped both in a plain `RuntimeException`, so `runSafe()` caught the `Error`; now it lets it through, as it does for any other path.
 - **`VStreamPar.merge` goes on with its other sources when one ends with its thread interrupted** ([#1941](https://github.com/higher-kinded-j/higher-kinded-j/pull/1941)). When a source reached its end with its thread's interrupt status set, the merge failed with an `InterruptedException`. Now that source ends as any other does. A source interrupted while it still gives elements, or whose pull throws the interrupt, still fails the merge.
+- **`Path.maybe(optional)` holds the value, not the `Optional`** ([#1963](https://github.com/higher-kinded-j/higher-kinded-j/pull/1963)). It wrapped the `Optional`, so an empty one was a `Just`, and `recover`, `orElse` and `toEitherPath` never saw an absence. Now it is `Nothing`, and a chain that compiles unchanged takes that track. A null `Optional`, once `Nothing`, throws `NullPointerException`. `Path.just(optional)` keeps the old shape.
 
 ### What stops a build that compiled {#build-changes}
 
@@ -106857,6 +106902,7 @@ With `hkj-spring-boot-openapi` beside springdoc, this method is documented as a 
 | Build | `preview = true` with a JDK other than 25, which now fails the build with a message that says so | Build with JDK 25, or leave `preview` off | [#1881](https://github.com/higher-kinded-j/higher-kinded-j/issues/1881) |
 | Build | A Maven build that names a compiler release below 25, which the plugin used to replace with 25 | Set the release to 25 or later: `hkj-core` is compiled for Java 25 | [#1881](https://github.com/higher-kinded-j/higher-kinded-j/issues/1881) |
 | Effect Paths | A `scopeJoiner.joiner()` passed to `StructuredTaskScope.open`, or kept as a `StructuredTaskScope.Joiner`: `joiner()` now returns Higher-Kinded-J's own `ScopeEngine.Joiner` | Add the `hkj-structured-jdk25` module and write `StructuredJoiners.of(scopeJoiner)`, as `MigrateDeprecationsTo0_7_0` does | [#1880](https://github.com/higher-kinded-j/higher-kinded-j/issues/1880) |
+| Effect Paths | A `MaybePath<Optional<T>>` taken from `Path.maybe(optional)`, or a chain that unwraps the `Optional` itself: `Path.maybe` now gives a `MaybePath<T>`. Also a bare `Path.maybe(null)`, which is now ambiguous | Use the value, as [Path.maybe given an Optional](../effect/compiler_errors.md#path-maybe-optional) shows, or write `Path.just(optional)` to keep the `Optional`. For the `null`, write `Path.nothing()` | [#1963](https://github.com/higher-kinded-j/higher-kinded-j/pull/1963) |
 | Optics | A `@ViaConstructor` `parameterOrder` that passes another value to a constructor parameter `geteMail()` reads, or, with `-Werror`, one that leaves that parameter out | Write the order the message offers; where the constructor derives the value on purpose, annotate the lens `@SuppressWarnings("shorter-constructor")` | [#1291](https://github.com/higher-kinded-j/higher-kinded-j/issues/1291) |
 | Mapping | In Gradle's incremental build, a spec whose domain or wire type, merge source or target, or the signature of a method its `Impl` inherits names a type another processor writes, which built before without its `Impl` | Build from clean, declare that type in source, or have its processor write it in a source set of its own | [#1793](https://github.com/higher-kinded-j/higher-kinded-j/issues/1793) |
 | Optics | An exhaustive `switch` over an `Edit` or a `FallibleEdit` that names `Edit.Infallible` and has no case for `Change` | Add a case for `Change`, the edit `Edits.diff` makes, or match `Edit` itself | [#815](https://github.com/higher-kinded-j/higher-kinded-j/issues/815) |
