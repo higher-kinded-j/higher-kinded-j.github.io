@@ -75,7 +75,7 @@
         <script src="../toc.js"></script>
     
 <link rel="canonical" href="https://higher-kinded-j.github.io/latest/effect/path_io.html">
-<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "IOPath", "url": "https://higher-kinded-j.github.io/latest/effect/path_io.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/effect/path_io.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "Creating IOPath instances; Deferred execution model; Error handling patterns; Resource management (bracket, withResource); Parallel execution.", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "Effect Path API", "error handling", "typed errors", "railway-oriented programming", "EitherPath", "MaybePath", "TryPath", "ValidationPath", "IOPath", "VTaskPath", "ForPath"], "articleSection": "Effect Path API", "dateModified": "2026-12-17"}</script>
+<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "IOPath", "url": "https://higher-kinded-j.github.io/latest/effect/path_io.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/effect/path_io.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "Creating IOPath instances; Deferred execution model; Error handling patterns; Resource management (bracket, withResource); Parallel execution.", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "Effect Path API", "error handling", "typed errors", "railway-oriented programming", "EitherPath", "MaybePath", "TryPath", "ValidationPath", "IOPath", "VTaskPath", "ForPath"], "articleSection": "Effect Path API", "dateModified": "2026-12-19"}</script>
 <link rel="alternate" type="text/markdown" href="https://higher-kinded-j.github.io/latest/effect/path_io.md">
 </head>
     <body>
@@ -303,25 +303,31 @@ an <code>IOPath</code> is just a description: a plan you haven't committed to ye
 </div>
 </div>
 <hr />
-<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJjcmVhdGlvbiJd" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJjcmVhdGlvbiJd" data-since="v0.6.0"></div>
 <h2 id="creation"><a class="header" href="#creation">Creation</a></h2>
 <!-- verify -->
+<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJSZWFkIiwgInRoZSIsICJmaWxlIiwgIm9ubHkiLCAid2hlbiIsICJ0aGUiLCAicGF0aCIsICJydW5zIiwgIlBhdGguaW9DYWxsYWJsZSJd" data-since="v0.6.0"></div>
 <pre><code class="language-java">// Pure value (no effects)
 IOPath&lt;Integer&gt; pure = Path.ioPure(42);
 
-// Deferred effect. `Path.io` takes a `Supplier`, which cannot throw a checked
-// exception, so a throwing call is wrapped where it is made.
-IOPath&lt;String&gt; readFile = Path.io(() -&gt; {
-    try {
-        return Files.readString(Paths.get("data.txt"));
-    } catch (IOException e) {
-        throw new UncheckedIOException(e);
-    }
-});
+// Read the file only when the path runs.
+IOPath&lt;String&gt; readFile = Path.ioCallable(() -&gt; Files.readString(Paths.get("data.txt")));
 
 // From existing IO
 IOPath&lt;Connection&gt; conn = Path.ioPath(databaseIO);
 </code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>Use <code>Path.ioCallable</code> for a call that can throw a checked exception. Each run calls it again.
+On its own, <code>IO.fromCallable</code> passes the original exception through without a wrapper.
+The unsafe runner does not declare it, so use <code>runSafe()</code> to capture it in a <code>Try</code>
+or <code>handleError</code> to supply a fallback.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+<p>Steps such as <code>withCircuitBreaker</code> and <code>withTimeout</code> in <a href="#resilience">Resilience</a>
+and <code>parZipWith</code> and <code>race</code> in <a href="#parallel-execution">Parallel Execution</a> wrap a
+checked exception in <code>VTaskExecutionException</code>. A retry after one of these steps
+must match the cause, for example <code>retryIf(e -&gt; e.getCause() instanceof IOException)</code>.
+If <code>withRetry</code> itself declines to retry a checked exception, <code>handleError</code> receives
+a <code>RuntimeException</code> with that exception as its cause.</p>
 <p>An <code>IOPath</code> always gives a value. <code>Path.ioPure(null)</code> throws at the call, and a supplier or <code>map</code> function that returns null fails the path when it runs, naming that function. A step with nothing to return is <code>Path.ioRunnable</code>, which gives <code>Unit</code>. <a href="../monads/vtask_monad.html#a-task-always-gives-a-value">A Task Always Gives a Value</a> sets out the rule every lazy type follows.</p>
 <div id="admonition-a-computation-that-throws" class="admonition admonish-tip" role="note" aria-labelledby="admonition-a-computation-that-throws-title">
 <div class="admonition-title">
@@ -414,9 +420,11 @@ IOPath&lt;Config&gt; withCleanup = Path.io(() -&gt; loadConfig())
 );
 // scanner.close() is called automatically
 </code></pre>
-<p>All three arguments to <code>bracket</code> are plain <code>Supplier</code>, <code>Function</code> and <code>Consumer</code>, so a
-resource whose acquisition, use or release throws a checked exception needs the same wrap
-the creation section shows. <code>bracketIO</code> and <code>withResourceIO</code> take a use function that
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJUaGUiLCAiYSIsICJhIiwgImEiLCAiSWYiLCAiYWNxdWlyaW5nIiwgInVzaW5nIiwgIm9yIiwgInJlbGVhc2luZyIsICJjYXRjaCIsICJpdCIsICJpbnNpZGUiLCAibGFtYmRhIiwgImFuZCIsICJyZXRocm93IiwgIml0IiwgInVuY2hlY2tlZCIsICJGb3IiLCAiZXhhbXBsZSIsICJhbiIsICJJT0V4Y2VwdGlvbiIsICJpbiIsICJhbiIsICJVbmNoZWNrZWRJT0V4Y2VwdGlvbiJd" data-since="v0.6.0"></div>
+<p>The three arguments to <code>bracket</code> are a <code>Supplier</code>, a <code>Function</code> and a <code>Consumer</code>.
+If acquiring, using or releasing a resource throws a checked exception, catch it
+inside the lambda and rethrow it unchecked. For example, wrap an <code>IOException</code>
+in an <code>UncheckedIOException</code>. <code>bracketIO</code> and <code>withResourceIO</code> take a use function that
 returns an <code>IOPath</code>, for when the body is itself an effect. When a release or <code>close()</code>
 throws, <a href="advanced_topics.html#the-bracket-pattern">The bracket Pattern</a> says which exception
 is reported.</p>
@@ -450,8 +458,11 @@ IOPath&lt;List&lt;String&gt;&gt; all = PathOps.parSequenceIO(ios);
     .withBulkhead(serviceBulkhead)                           // cap concurrent callers
     .withTimeout(Duration.ofSeconds(2));                     // bounds it all, waits included
 </code></pre>
-<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJyZXRyeU9uIiwgIm1hdGNoZXMiLCAidGhlIiwgImNsYXNzIiwgInRocm93biIsICJub3QiLCAiaXRzIiwgImNhdXNlIiwgIkEiLCAiUGF0aC5pbyIsICJzdXBwbGllciIsICJjYW5ub3QiLCAidGhyb3ciLCAiYSIsICJjaGVja2VkIiwgIklPRXhjZXB0aW9uIiwgIm5hbWUiLCAidW5jaGVja2VkIiwgImV4Y2VwdGlvbiIsICJ5b3VyIiwgImNsaWVudCIsICJ0aHJvd3MiLCAiaGVyZSIsICJVbmNoZWNrZWRJT0V4Y2VwdGlvbiIsICJyZXRyeShtYXhBdHRlbXB0cyIsICJpbml0aWFsRGVsYXkiLCAiaXMiLCAic2hvcnRoYW5kIiwgImZvciIsICJ3aXRoUmV0cnkiLCAiZXhwb25lbnRpYWwiLCAiYmFja29mZiIsICJhbmQiLCAiaml0dGVyIiwgImZyb20iLCAiZGVsYXkiLCAicmV0cnlpbmciLCAiZXZlcnkiLCAiZXhjZXB0aW9uIiwgImJ1dCIsICJhbiIsICJvcGVuIiwgImNpcmN1aXQncyIsICJyZWplY3Rpb24iLCAiVXNlIiwgIm9uZSIsICJyZXRyeSIsICJwZXIiLCAiY2hhaW4iLCAidHdvIiwgIm5lc3QiLCAidGhlaXIiLCAiYXR0ZW1wdHMiLCAibXVsdGlwbHkiXQ==" data-since="v0.6.0"></div>
-<p><code>retryOn</code> matches the class thrown, not its cause. A <code>Path.io</code> supplier cannot throw a checked <code>IOException</code>, so name the unchecked exception your client throws, here <code>UncheckedIOException</code>. <code>retry(maxAttempts, initialDelay)</code> is shorthand for <code>withRetry</code> with exponential backoff and jitter from that delay, retrying every exception but an open circuit's rejection. Use one retry per chain: two nest, and their attempts multiply.</p>
+<div class="hkj-ct-mark" data-kind="modified" data-run="mid" data-words="WyJyZXRyeU9uIiwgIm1hdGNoZXMiLCAidGhlIiwgImNsYXNzIiwgInRocm93biIsICJub3QiLCAiaXRzIiwgImNhdXNlIiwgIkEiLCAiUGF0aC5pbyIsICJzdXBwbGllciIsICJjYW5ub3QiLCAidGhyb3ciLCAiYSIsICJjaGVja2VkIiwgIklPRXhjZXB0aW9uIiwgIm5hbWUiLCAidW5jaGVja2VkIiwgImV4Y2VwdGlvbiIsICJ5b3VyIiwgImNsaWVudCIsICJ0aHJvd3MiLCAiaGVyZSIsICJVbmNoZWNrZWRJT0V4Y2VwdGlvbiIsICJGb3IiLCAiUGF0aC5pb0NhbGxhYmxlIiwgImFmdGVyIiwgInNlZSIsICJDcmVhdGlvbl0oI2NyZWF0aW9uIiwgImZvciIsICJob3ciLCAidG8iLCAibWF0Y2giLCAiY2F1c2UiXQ==" data-since="v0.6.0"></div>
+<p><code>retryOn</code> matches the class thrown, not its cause. A <code>Path.io</code> supplier cannot throw a checked <code>IOException</code>, so name the unchecked exception your client throws, here <code>UncheckedIOException</code>.
+For <code>Path.ioCallable</code> after a circuit breaker, see <a href="#creation">Creation</a> for how to match the cause.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p><code>retry(maxAttempts, initialDelay)</code> is shorthand for <code>withRetry</code> with exponential backoff and jitter from that delay, retrying every exception but an open circuit's rejection. Use one retry per chain: two nest, and their attempts multiply.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
 <p><code>IOPath</code> has no typed error channel, so failures surface on the failure channel: <code>withTimeout</code> fails with a <code>CompletionException</code> wrapping the <code>TimeoutException</code> (the same surfacing as <code>CompletableFuturePath.withTimeout</code>), a circuit breaker that turns the call away throws <code>CircuitOpenException</code>, and a full bulkhead throws <code>BulkheadFullException</code>. When the time runs out, the computation is interrupted, and the path fails once it has stopped; to fail on time whether or not it can stop, put <code>detachOnCancel()</code> before <code>withTimeout</code>, as <a href="path_vtask.html#timeouts">VTaskPath</a> explains. An interrupt of the caller reaches it too, and surfaces as a <code>VTaskExecutionException</code> wrapping the <code>InterruptedException</code>, with the interrupt status set. <code>handleError</code>, <code>handleErrorWith</code>, <code>catching</code> and <code>asMaybe</code> let it through, as <a href="../monads/vtask_monad.html#an-interrupt-is-a-stop">An interrupt is a stop</a> explains. To land a timeout or rejection as a typed <code>Left</code> instead, use the static <code>EitherPath</code> combinators (<code>EitherPath.withTimeout(step, duration, onTimeout)</code> and friends).</p>
 <p>See <a href="../resilience/ch_intro.html">Resilience Patterns</a> for the per-carrier availability table, and <a href="patterns.html">Patterns and Recipes</a> for more recipes.</p>
