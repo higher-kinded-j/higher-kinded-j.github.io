@@ -83,7 +83,7 @@ Returns `Either.right(value)` if non-null, `Either.left(error)` if null.
         getEither(commissionLens, "Commission not agreed", newcomer);
     // Left(Commission not agreed)
 
-    String message = commission.fold(error -> "AppError: " + error, c -> "Commission: " + c + "%");
+    String message = commission.fold(error -> "Error: " + error, c -> "Commission: " + c + "%");
 ```
 
 #### `getValidated`: Access with Validation Error
