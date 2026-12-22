@@ -4066,7 +4066,231 @@ own signatures, [generate a Path class for it with `@PathSource`](path_source.md
 
 ---
 
-## Quick Reference
+## When Does It Run, and Where? {#when-does-it-run}
+
+A Path either does its work as the chain is built, or waits until you run it. The difference decides when a card is charged, so know it before you chain a step with a side effect.
+
+| Path | A step runs | On | `run()` gives |
+|---|---|---|---|
+| `MaybePath`, `EitherPath`, `TryPath`, `ValidationPath` | on the line that adds it, or never, when the value is on the other track | the thread that builds the chain | the result, already worked out |
+| `IOPath` | each time `unsafeRun()`, `runSafe()` or `toTryPath()` is called | the thread that calls it | an `IO` that has not run |
+| `VTaskPath` | each time `unsafeRun()`, `runSafe()`, `toTryPath()` or `runAsync()` is called | the thread that calls it, or a new virtual thread for `runAsync()`; a step that forks runs its paths on virtual threads of their own | a `VTask` that has not run |
+| `VResultPath` | each time `unsafeRun()` or `runAsync()` is called | the same as `VTaskPath` | a `VTask<Either<E, A>>` that has not run |
+
+The [Quick Reference](#quick-reference) table's Evaluation column says when every other Path runs. A test holds each row of this table, and the rest of this section shows them.
+
+**A Path that holds a value has run by the time you have it.** The step has run once, and `run()` runs nothing again:
+
+```java
+    AtomicInteger charges = new AtomicInteger();
+    Thread builder = Thread.currentThread();
+    AtomicReference<Thread> ranOn = new AtomicReference<>();
+
+    EitherPath<String, Integer> charged =
+        Path.<String, String>right("order-1")
+            .map(
+                order -> {
+                  ranOn.set(Thread.currentThread());
+                  return charges.incrementAndGet();
+                });
+
+    // Nothing has called run(), and the step has run, on the thread that built the chain
+    assertThat(charges).hasValue(1);
+    assertThat(ranOn).hasValue(builder);
+
+    // run() hands over the result, and runs nothing again
+    Either<String, Integer> result = charged.run();
+    assertThat(charges).hasValue(1);
+```
+
+**An `IOPath` waits, and runs again on every call.** Build it where you like; nothing happens until `unsafeRun()`, `runSafe()` or `toTryPath()`:
+
+```java
+    AtomicInteger charges = new AtomicInteger();
+    Thread caller = Thread.currentThread();
+    AtomicReference<Thread> ranOn = new AtomicReference<>();
+
+    IOPath<Integer> charge =
+        Path.io(
+            () -> {
+              ranOn.set(Thread.currentThread());
+              return charges.incrementAndGet();
+            });
+    IO<Integer> unwrapped = charge.run();
+
+    // Building the path ran nothing, and neither did run()
+    assertThat(charges).hasValue(0);
+
+    // unsafeRun() runs it, on the thread that calls it, and a second call runs it again
+    charge.unsafeRun();
+    assertThat(ranOn).hasValue(caller);
+    ranOn.set(null);
+    charge.runSafe();
+    assertThat(ranOn).hasValue(caller);
+    assertThat(charges).hasValue(2);
+
+    // toTryPath() runs it too, at once, and holds what it gave
+    ranOn.set(null);
+    TryPath<Integer> held = charge.toTryPath();
+    assertThat(charges).hasValue(3);
+    assertThat(ranOn).hasValue(caller);
+```
+
+**A `VTaskPath` waits too, and `runAsync()` moves it to a virtual thread.** `unsafeRun()` and `runSafe()` stay on the thread that calls them, and `toTryPath()` runs the path as well:
+
+```java
+    AtomicInteger quotes = new AtomicInteger();
+    Thread caller = Thread.currentThread();
+    AtomicReference<Thread> ranOn = new AtomicReference<>();
+
+    VTaskPath<Integer> quote =
+        Path.vtask(
+            () -> {
+              ranOn.set(Thread.currentThread());
+              return quotes.incrementAndGet();
+            });
+    VTask<Integer> unwrapped = quote.run();
+
+    // Building the path ran nothing, and neither did run()
+    assertThat(quotes).hasValue(0);
+
+    // unsafeRun() and runSafe() run it on the thread that calls them, once for each call
+    quote.unsafeRun();
+    assertThat(ranOn).hasValue(caller);
+    ranOn.set(null);
+    quote.runSafe();
+    assertThat(ranOn).hasValue(caller);
+    assertThat(quotes).hasValue(2);
+
+    // toTryPath() runs it too, at once, and holds what it gave
+    quote.toTryPath();
+    assertThat(quotes).hasValue(3);
+
+    // runAsync() runs it on a new virtual thread
+    quote.runAsync().join();
+    assertThat(ranOn.get().isVirtual()).isTrue();
+    assertThat(ranOn.get()).isNotEqualTo(caller);
+```
+
+**A `VResultPath` runs as a `VTaskPath` does**, and hands back an `Either`:
+
+```java
+    AtomicInteger charges = new AtomicInteger();
+    Thread caller = Thread.currentThread();
+    AtomicReference<Thread> ranOn = new AtomicReference<>();
+
+    VResultPath<String, Integer> charge =
+        Path.vresultDefer(
+            () -> {
+              ranOn.set(Thread.currentThread());
+              return Either.right(charges.incrementAndGet());
+            });
+    VTask<Either<String, Integer>> unwrapped = charge.run();
+
+    // Building the path ran nothing, and neither did run()
+    assertThat(charges).hasValue(0);
+
+    // unsafeRun() runs it on the thread that calls it, and gives the Either
+    Either<String, Integer> first = charge.unsafeRun();
+    assertThat(first).isEqualTo(Either.right(1));
+    assertThat(ranOn).hasValue(caller);
+
+    // runAsync() runs it again, on a new virtual thread
+    charge.runAsync().join();
+    assertThat(charges).hasValue(2);
+    assertThat(ranOn.get().isVirtual()).isTrue();
+    assertThat(ranOn.get()).isNotEqualTo(caller);
+```
+
+**On a `VTaskPath`, `zipWith` and `parZipWith` each start a virtual thread for both paths**, and run them at the same time. Each path here waits until the other has started, so the call returns only because both ran at once:
+
+```java
+    Phaser bothStarted = new Phaser(2);
+    AtomicReference<Thread> rateThread = new AtomicReference<>();
+    AtomicReference<Thread> quoteThread = new AtomicReference<>();
+
+    VTaskPath<Integer> rate =
+        Path.vtask(
+            () -> {
+              rateThread.set(Thread.currentThread());
+              bothStarted.arriveAndAwaitAdvance(); // returns once the other path has started too
+              return 2;
+            });
+    VTaskPath<Integer> quote =
+        Path.vtask(
+            () -> {
+              quoteThread.set(Thread.currentThread());
+              bothStarted.arriveAndAwaitAdvance();
+              return 20;
+            });
+
+    assertThat(rate.parZipWith(quote, (r, q) -> r * q).unsafeRun()).isEqualTo(40);
+    assertThat(rateThread.get().isVirtual()).isTrue();
+    assertThat(quoteThread.get().isVirtual()).isTrue();
+    assertThat(rateThread.get()).isNotEqualTo(quoteThread.get());
+
+    // zipWith forks in the same way
+    assertThat(rate.zipWith(quote, (r, q) -> r * q).unsafeRun()).isEqualTo(40);
+```
+
+**An `IOPath`'s `zipWith` runs one path after the other**, on the thread that calls it:
+
+```java
+    Thread caller = Thread.currentThread();
+    List<String> events = new ArrayList<>();
+
+    IOPath<Integer> rate =
+        Path.io(
+            () -> {
+              events.add("rate starts");
+              assertThat(Thread.currentThread()).isEqualTo(caller);
+              events.add("rate ends");
+              return 2;
+            });
+    IOPath<Integer> quote =
+        Path.io(
+            () -> {
+              events.add("quote starts");
+              assertThat(Thread.currentThread()).isEqualTo(caller);
+              return 20;
+            });
+
+    assertThat(rate.zipWith(quote, (r, q) -> r * q).unsafeRun()).isEqualTo(40);
+    assertThat(events).containsExactly("rate starts", "rate ends", "quote starts");
+```
+
+**Its `parZipWith` starts a virtual thread for each**, and runs them at the same time:
+
+```java
+    Phaser bothStarted = new Phaser(2);
+    AtomicReference<Thread> rateThread = new AtomicReference<>();
+    AtomicReference<Thread> quoteThread = new AtomicReference<>();
+
+    IOPath<Integer> rate =
+        Path.io(
+            () -> {
+              rateThread.set(Thread.currentThread());
+              bothStarted.arriveAndAwaitAdvance(); // returns once the other path has started too
+              return 2;
+            });
+    IOPath<Integer> quote =
+        Path.io(
+            () -> {
+              quoteThread.set(Thread.currentThread());
+              bothStarted.arriveAndAwaitAdvance();
+              return 20;
+            });
+
+    assertThat(rate.parZipWith(quote, (r, q) -> r * q).unsafeRun()).isEqualTo(40);
+    assertThat(rateThread.get().isVirtual()).isTrue();
+    assertThat(quoteThread.get().isVirtual()).isTrue();
+```
+
+A thread that a step starts does not always see what the first thread carried, such as a trace id or the signed-in user. A `parZipWith` fork keeps the request data that is registered, and `runAsync()` keeps none. [Integration with VTask and Scope](context_request.md#integration-with-vtask-and-scope) lists every operator that starts a thread and what it sees there.
+
+---
+
+## Quick Reference {#quick-reference}
 
 | Path Type | Wraps | Error Type | Evaluation | Key Use Case |
 |-----------|-------|------------|------------|--------------|
@@ -109349,6 +109573,8 @@ CI runs by itself on each pull request against `main`, except for an account tha
 2. Choose **Java CI with Gradle, JaCoCo, and Codecov**, and **Book Checks** as well if you changed the book, then **Run workflow** on your branch.
 
 If **Run workflow** is missing, bring your fork's `main` up to date with the **Sync fork** button on its home page. GitHub offers it only for a workflow on the fork's default branch. Then merge `main` into your branch, as [Keeping Your Branch Up to Date](#keeping-your-branch-up-to-date) shows, because the run uses the workflow as your branch has it.
+
+A run you start by hand runs every test and check in the workflow. A pull request's run reuses the results saved on `main` for each task whose inputs are the same, and its log marks those tasks `FROM-CACHE`. On your own machine, add `--rerun-tasks` to a Gradle command to run everything again.
 
 ### The Pre-release Checks
 
