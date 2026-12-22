@@ -38,6 +38,7 @@ The code on this page uses these imports. `Order` is one of the order records th
 ```java
 import java.util.Map;
 import java.util.UUID;
+import org.higherkindedj.example.book.foundations.CheckoutError;
 import org.higherkindedj.example.book.foundations.OrderError;
 import org.higherkindedj.example.book.optics.cast.Order;
 import org.higherkindedj.example.book.optics.cast.OrderFocus;
@@ -49,8 +50,12 @@ import org.higherkindedj.hkt.either.Either;
 The error is a sealed interface, with one record for each way the order service can refuse:
 
 ```java
-/** Why the order service refused a request. */
-public sealed interface OrderError {
+/**
+ * Why the order service refused a request. {@link CheckoutError} groups the errors that paying for
+ * an order adds.
+ */
+public sealed interface OrderError
+    permits OrderError.NotFound, OrderError.AlreadyShipped, CheckoutError {
 
   /** No order has this id. */
   record NotFound(UUID orderId) implements OrderError {}
@@ -131,6 +136,7 @@ A `switch` over the two cases reads the result, and the compiler checks that eve
       case Either.Right(Order order) -> "order is " + order.status();
       case Either.Left(OrderError.NotFound(UUID id)) -> "no order " + id;
       case Either.Left(OrderError.AlreadyShipped(UUID id)) -> "order " + id + " has shipped";
+      case Either.Left(CheckoutError unpaid) -> "order " + unpaid.orderId() + " is not paid for";
     };
   }
 
