@@ -157,7 +157,7 @@ A `from` step waits for the step before it, because it may use that step's value
 
 ```java
     // Nothing is asked until the path is run
-    Try<Quote> quoted = quote(liveRates(), courier(), order).runSafe();
+    Try<Quote> quoted = quote(StubRates.live(), StubCourier.quoting(), order).runSafe();
     // Success(Quote[rate=1.17, delivery=3.50, euros=50.90])
 ```
 

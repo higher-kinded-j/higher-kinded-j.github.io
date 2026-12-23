@@ -51,8 +51,8 @@ The error is a sealed interface, with one record for each way the order service 
 
 ```java
 /**
- * Why the order service refused a request. {@link CheckoutError} groups the errors that paying for
- * an order adds.
+ * Why the order service refused a request. {@link CheckoutError} groups the errors that checking
+ * out an order adds.
  */
 public sealed interface OrderError
     permits OrderError.NotFound, OrderError.AlreadyShipped, CheckoutError {
@@ -136,7 +136,8 @@ A `switch` over the two cases reads the result, and the compiler checks that eve
       case Either.Right(Order order) -> "order is " + order.status();
       case Either.Left(OrderError.NotFound(UUID id)) -> "no order " + id;
       case Either.Left(OrderError.AlreadyShipped(UUID id)) -> "order " + id + " has shipped";
-      case Either.Left(CheckoutError unpaid) -> "order " + unpaid.orderId() + " is not paid for";
+      case Either.Left(CheckoutError unpaid) ->
+          "order " + unpaid.orderId() + " was not checked out";
     };
   }
 

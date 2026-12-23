@@ -91,7 +91,7 @@ The third run is the same step with two guards:
 `handleError` gives the stored rate in place of a failure, so a rate service that is down no longer fails the price. `withTimeout` gives the courier a limit. A courier that does not answer in time fails the path with a `TimeoutException`. Here `stalled` is a courier that never answers:
 
 ```java
-    VTaskPath<Price> slow = priceGuarded(liveRates(), stalled, order(), Duration.ofMillis(50));
+    VTaskPath<Price> slow = priceGuarded(StubRates.live(), stalled, order(), Duration.ofMillis(50));
 
     assertThatTry(slow.runSafe()).isFailure().hasExceptionOfType(TimeoutException.class);
 ```
@@ -116,8 +116,8 @@ A method calls `price` twice, for the same order and the same courier, and keeps
 **Once.** Building a `VTaskPath` asks nobody anything, however many are built. Each run of a path makes its calls, so the one `runSafe()` is the one quote. `VTaskPathBookTest` holds this. Where this lives: [In use](#in-use).
 
 ```java
-    VTaskPath<Price> first = price(liveRates(), counting, order());
-    VTaskPath<Price> second = price(liveRates(), counting, order());
+    VTaskPath<Price> first = price(StubRates.live(), counting, order());
+    VTaskPath<Price> second = price(StubRates.live(), counting, order());
     assertThat(quotes).hasValue(0);
 
     first.runSafe();
@@ -133,7 +133,7 @@ The rate service throws an `IOException`. One caller runs the path with `runSafe
 **`runSafe()` gives a `Failure` holding the `IOException`. `unsafeRun()` throws a `VTaskExecutionException` with the `IOException` as its cause.** `unsafeRun()` has to wrap a checked exception, and throws a `RuntimeException` as it is. `runSafe()` wraps nothing. `VTaskPathBookTest` holds both. Where this lives: [Running tasks](#running-tasks).
 
 ```java
-    VTaskPath<BigDecimal> rate = Path.vtask(ratesDown()::toEuros);
+    VTaskPath<BigDecimal> rate = Path.vtask(StubRates.down()::toEuros);
 
     assertThatTry(rate.runSafe()).isFailure().hasExceptionOfType(IOException.class);
 

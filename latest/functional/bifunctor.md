@@ -71,8 +71,8 @@ The order service refuses a request with an `OrderError`:
 
 ```java
 /**
- * Why the order service refused a request. {@link CheckoutError} groups the errors that paying for
- * an order adds.
+ * Why the order service refused a request. {@link CheckoutError} groups the errors that checking
+ * out an order adds.
  */
 public sealed interface OrderError
     permits OrderError.NotFound, OrderError.AlreadyShipped, CheckoutError {
@@ -108,7 +108,7 @@ A caller sees a message rather than the `OrderError`, and the order's status rat
     return switch (error) {
       case OrderError.NotFound _ -> "no such order";
       case OrderError.AlreadyShipped _ -> "the order has shipped";
-      case CheckoutError _ -> "the order could not be paid for";
+      case CheckoutError _ -> "the order could not be checked out";
     };
   }
 

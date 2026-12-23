@@ -32,19 +32,19 @@ Before the order service can find, price or charge anything, it has a request to
 
 ```java
   /** What a customer sends to place an order: text and numbers, none of it checked. */
-  record OrderRequest(String name, String email, List<LineRequest> lines) {}
+  public record OrderRequest(String name, String email, List<LineRequest> lines) {}
 
-  record LineRequest(String sku, int quantity) {}
+  public record LineRequest(String sku, int quantity) {}
 
   /** The same request once every part of it has passed its check. */
-  record NewOrder(Customer customer, List<LineRequest> lines) {}
+  public record NewOrder(Customer customer, List<LineRequest> lines) {}
 
 ```
 
 A customer who has mistyped an email address and a quantity wants to hear about both, not about one now and the other after the next submit. So the step runs every check, whatever the others found. Bean Validation reports every fault too, on the object it was given. This step also returns a new type, so code that holds a `NewOrder` knows it was checked:
 
 ```java
-  static ValidationPath<NonEmptyList<FieldError>, NewOrder> validate(OrderRequest request) {
+  public static ValidationPath<NonEmptyList<FieldError>, NewOrder> validate(OrderRequest request) {
     return Path.fields()
         .field("name", name(request.name()))
         .field("email", email(request.email()))
