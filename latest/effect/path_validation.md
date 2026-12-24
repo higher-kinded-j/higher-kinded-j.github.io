@@ -57,17 +57,22 @@ A customer who has mistyped an email address and a quantity wants to hear about 
 `Path.fields()` opens an assembly. Each `field` adds one checked part under a label, and `apply` builds the result from the parts when all of them are valid. The checks are ordinary methods that return a `ValidationPath`:
 
 ```java
+  // A field the request left out is null, and is refused as a blank one is
   static ValidationPath<NonEmptyList<FieldError>, String> name(String raw) {
-    return raw.isBlank() ? Path.invalidNel(FieldError.of("is required")) : Path.validNel(raw);
+    return raw == null || raw.isBlank()
+        ? Path.invalidNel(FieldError.of("is required"))
+        : Path.validNel(raw);
   }
 
   static ValidationPath<NonEmptyList<FieldError>, EmailAddress> email(String raw) {
-    return raw.contains("@")
+    return raw != null && raw.contains("@")
         ? Path.validNel(new EmailAddress(raw))
         : Path.invalidNel(FieldError.of("is not an email address"));
   }
 
 ```
+
+Text or a list that a JSON body leaves out arrives as `null`. These checks refuse it, so a customer who leaves out all three fields is told of all three, where a check that threw would report none.
 
 A check does not say which field it is checking. `FieldError.of` makes an error with a message and no location, and `field("email", ...)` adds the label, so the same `email` check can serve any field that holds an address.
 
@@ -96,7 +101,7 @@ A list has no label for each element, so `lines` gives each line its position, c
   // Each line is checked under its position, so an error says which line it belongs to
   static ValidationPath<NonEmptyList<FieldError>, List<LineRequest>> lines(
       List<LineRequest> lines) {
-    if (lines.isEmpty()) {
+    if (lines == null || lines.isEmpty()) {
       return Path.invalidNel(FieldError.of("needs at least one line"));
     }
     return PathOps.traverseValidated(
@@ -106,6 +111,9 @@ A list has no label for each element, so `lines` gives each line its position, c
   }
 
   static ValidationPath<NonEmptyList<FieldError>, LineRequest> line(LineRequest line) {
+    if (line == null) {
+      return Path.invalidNel(FieldError.of("is required"));
+    }
     return Path.fields()
         .field("sku", sku(line.sku()))
         .field("quantity", quantity(line.quantity()))
