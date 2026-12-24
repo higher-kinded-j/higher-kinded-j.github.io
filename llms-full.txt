@@ -6380,30 +6380,34 @@ The `bracket` pattern ensures resources are properly released:
 IOPath<Report> report = IOPath.bracket(
     () -> pool.borrow(),           // acquire
     conn -> conn.query(sql),       // use
-    conn -> pool.release(conn)     // release (always runs)
+    conn -> pool.release(conn)     // release
 );
 ```
 
 ### withResource
 
-For `AutoCloseable` resources:
+`withResource` closes an `AutoCloseable` resource after use. The open can
+throw a checked exception.
 
 <!-- verify -->
 ```java
-IOPath<String> content = IOPath.withResource(
-    () -> new Scanner(source),
-    scanner -> scanner.useDelimiter("\\A").next()
+IOPath<List<String>> lines = IOPath.withResource(
+    () -> Files.newBufferedReader(Paths.get("data.txt")),
+    reader -> reader.lines().toList()
 );
-// scanner.close() is called automatically
 ```
 
-The three arguments to `bracket` are a `Supplier`, a `Function` and a `Consumer`.
-If acquiring, using or releasing a resource throws a checked exception, catch it
-inside the lambda and rethrow it unchecked. For example, wrap an `IOException`
-in an `UncheckedIOException`. `bracketIO` and `withResourceIO` take a use function that
-returns an `IOPath`, for when the body is itself an effect. When a release or `close()`
-throws, [The bracket Pattern](advanced_topics.md#the-bracket-pattern) says which exception
-is reported.
+`bracket`, `bracketIO`, `withResource` and `withResourceIO` take a `Callable`
+to acquire the resource. A failure to open it reaches `runSafe()` as the
+original exception. Open one resource per acquire and put any work that
+can fail after the open in the use function.
+
+`bracketIO` and `withResourceIO` take a use function that returns an `IOPath`.
+Use `Path.ioCallable` for a checked call there. A custom release in `bracket`
+or `bracketIO` takes a `Consumer`. To release a resource with a checked
+`IOException`, for example, wrap it in an `UncheckedIOException`.
+[The bracket Pattern](advanced_topics.md#the-bracket-pattern) explains which
+exception is reported when release fails.
 
 ---
 
@@ -11042,11 +11046,10 @@ IOPath<List<String>> lines = IOPath.withResource(
 
 `withResource` closes the reader after use, and reports an exception from
 `close()` as `bracket` reports [a failing release](#the-bracket-pattern). So a
-writer whose final flush fails does not report success. The functions an
-`IOPath` runs cannot throw a checked exception, so after a successful use
-`withResource` wraps one from `close()`. An `IOException` becomes an
-`UncheckedIOException`, and any other checked exception the cause of a
-`RuntimeException`. `getCause()` returns the original. An `InterruptedException`
+writer whose final flush fails does not report success. After a successful
+use, `withResource` wraps a checked exception from `close()`. An `IOException`
+becomes an `UncheckedIOException`. Any other checked exception is the cause of
+a `RuntimeException`. `getCause()` returns the original. An `InterruptedException`
 from `close()` also sets the thread's interrupt status, whether the use failed
 or succeeded.
 
@@ -11061,8 +11064,8 @@ or succeeded.
 ```
 
 After a failed use, `withResource` suppresses the exception from `close()` onto
-the use's exception, as `close()` threw it. A resource supplier that returns
-null fails the path with a `NullPointerException` before the use runs.
+the use's exception, as `close()` threw it. An acquire that returns null fails
+the path with a `NullPointerException` before the use runs.
 
 #### withResourceIO Variant
 
@@ -11073,9 +11076,8 @@ IOPath<Config> config = IOPath.withResourceIO(
     stream -> Path.io(() -> parseConfig(stream))
 );
 
-// `bracket` and friends take a plain Supplier, Function and Consumer, so a
-// checked exception in any of the three is wrapped where it is raised. See
-// [IOPath](path_io.md) for the shape of that wrap.
+// The acquire can throw a checked exception. Use Path.ioCallable for
+// a checked call in the use path.
 ```
 
 ### guarantee for Cleanup Actions
@@ -11104,22 +11106,19 @@ IOPath<Result> withCleanup = process()
 
 ### Nested Resources
 
-Resources often nest. `bracket` composes cleanly:
+Nest `withResourceIO` calls when each resource needs the previous one.
 
 <!-- verify -->
 ```java
-IOPath<List<Row>> nested = IOPath.bracketIO(
+IOPath<List<Row>> nested = IOPath.withResourceIO(
     () -> acquireConnection(),
-    connection -> IOPath.bracketIO(
+    connection -> IOPath.withResourceIO(
         () -> connection.prepareStatement(sql),
-        statement -> IOPath.bracket(
-            () -> statement.executeQuery(),
-            resultSet -> processResults(resultSet),
-            resultSet -> resultSet.close()
-        ),
-        statement -> statement.close()
-    ),
-    connection -> connection.close()
+        statement -> IOPath.withResourceIO(
+            statement::executeQuery,
+            resultSet -> Path.ioCallable(() -> processResults(resultSet))
+        )
+    )
 );
 ```
 
@@ -108265,6 +108264,7 @@ Traversals cover a tree nested in a record or flat in a table's rows, and a fold
 
 ## Effect Paths {#effect-paths}
 
+- **IOPath can open a resource with a checked call** ([#2002](https://github.com/higher-kinded-j/higher-kinded-j/issues/2002)). `bracket`, `bracketIO`, `withResource` and `withResourceIO` take a `Callable` to open the resource. An acquire failure reaches the path as thrown. An `InterruptedException` also sets the interrupt status. See [Resource Management](../effect/path_io.md#resource-management) and [Upgrading](#build-changes).
 - **`IO.fromCallable` and `Path.ioCallable` defer a call that can throw a checked exception** ([#1858](https://github.com/higher-kinded-j/higher-kinded-j/issues/1858)). The call runs each time the path runs. The path alone preserves the original exception. See [IOPath creation](../effect/path_io.md#creation) for how resilience and parallel steps wrap it.
 - **`WriterPath` builds logs without copying using persistent tree nodes** ([#1741](https://github.com/higher-kinded-j/higher-kinded-j/issues/1741)). Operations like `via`, `then`, and `zipWith` join log sub-trees in O(1) time without copying either. The combined log is computed only on first read through iterative traversal. If `combine` or `combineAll` throws, the exception surfaces at that read, not during chaining.
 - **`fromPublisher` keeps its end signal when the queue is full** ([#1574](https://github.com/higher-kinded-j/higher-kinded-j/issues/1574)). A publisher sending more than requested could lose completion or failure. The stream now drains buffered elements and delivers the first end. Completion on the reading thread no longer waits for queue space.
@@ -108465,6 +108465,7 @@ Traversals cover a tree nested in a record or flat in a table's rows, and a fold
 
 | Area | Now fails the build | Do this | Issue |
 |---|---|---|---|
+| Effect Paths | A `Supplier` variable passed as the acquire of `IOPath.bracket`, `bracketIO`, `withResource` or `withResourceIO` | Pass `open::get` for a `Supplier` named `open`. Recompile callers built against 0.6 to avoid `NoSuchMethodError` | [#2002](https://github.com/higher-kinded-j/higher-kinded-j/issues/2002) |
 | Effect Paths | A record pattern that takes `RetryEvent` apart into four components | Add a fifth, for `delaySource` | [#800](https://github.com/higher-kinded-j/higher-kinded-j/issues/800) |
 | Build | Code of your own that uses a preview feature, compiled with the flag the Gradle or Maven plugin used to add | Add `--enable-preview` to your own build, or on JDK 25 set `preview = true` (`<preview>true</preview>` in Maven), which also adds `hkj-structured-jdk25` | [#1881](https://github.com/higher-kinded-j/higher-kinded-j/issues/1881) |
 | Build | `preview = true` with a JDK other than 25, which now fails the build with a message that says so | Build with JDK 25, or leave `preview` off | [#1881](https://github.com/higher-kinded-j/higher-kinded-j/issues/1881) |
