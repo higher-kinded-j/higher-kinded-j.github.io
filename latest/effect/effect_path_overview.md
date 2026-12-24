@@ -212,7 +212,7 @@ Three operators do most of the work on a railway. Each is drawn here, beside the
     // Left(AlreadyShipped[orderId=00000000-0000-0000-0000-000000000002])
 ```
 
-Use `map` when the function returns a plain value, and `via` when it returns a Path.
+Use `map` when the function returns a plain value, and `via` when it returns a Path. Give `map` a function that returns a Path and the result is a Path inside a Path. With the build plugin, the HKJ checker warns `map() here nests the effect` where the function is a lambda that returns the same kind of Path. It does not read a method reference, as [Common Compiler Errors](compiler_errors.md#map-nests-effect) explains.
 
 ### recover: back to the success track {#recover}
 
