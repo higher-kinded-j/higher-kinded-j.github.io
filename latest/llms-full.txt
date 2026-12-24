@@ -32949,6 +32949,9 @@ import java.util.Map;
 import java.util.Optional;
 import org.higherkindedj.optics.Fold;
 import org.higherkindedj.optics.Traversal;
+import org.higherkindedj.optics.indexed.IndexedTraversal;
+import org.higherkindedj.optics.util.IndexedTraversals;
+import org.higherkindedj.optics.util.Trail;
 import org.higherkindedj.optics.util.Traversals;
 import org.higherkindedj.optics.util.TreeTraversals;
 
@@ -33095,8 +33098,40 @@ It is a `Fold` because a lookup can read a node's children and has nowhere to wr
 
 The lookup can lead anywhere, not only down: one that returns a type's supertype walks an inheritance chain upwards.
 
+---
+
+## Where a node sits: its depth and ancestors {#indexed-walks}
+
+A plain walk hands your function the node alone. Each factory has an indexed form that hands it the node's `Trail` as well:
+
+| Plain | Indexed | You get |
+|---|---|---|
+| `nested` | `nestedIndexed` | An `IndexedTraversal` over every node |
+| `rows` | `rowsIndexed` | An `IndexedTraversal` over every row |
+| `reachable` | `reachableIndexed` | A read-only `IndexedFold` over every node reached |
+
+`trail.depth()` is the number of steps from the root, and `trail.ancestors()` lists the nodes on the way down, root first. The root has depth zero and no ancestors. The depth is all an indented listing needs:
+
+``` java
+    IndexedTraversal<Trail<CategoryNode>, CategoryNode, CategoryNode> everyNode =
+        TreeTraversals.nestedIndexed(CategoryNodeLenses.children());
+
+    List<String> listing =
+        IndexedTraversals.toIndexedList(everyNode, catalogue).stream()
+            .map(found -> "  ".repeat(found.first().depth()) + found.second().name())
+            .toList();
+    // all
+    //   garden
+    //     tools
+    //     seeds
+    //   home
+    //     lighting
+```
+
+An indexed form takes the same arguments as its plain one and visits the same nodes in the same order. The trail is an index like a list's position, so `imodify`, `filterIndex` and `findWithIndex` work as [Indexed Optics](indexed_optics.md) shows. For example, `everyNode.filterIndex(trail -> trail.depth() == 1)` focuses the root's children.
+
 ~~~admonish tip title="You can ship now"
-You can list or rewrite every node of a nested record, list table rows depth-first and rewrite a loaded subtree, and walk a lookup without fear of a loop. The rest of this page is for when you need the precise contracts.
+You can list or rewrite every node of a nested record, indent a listing by depth, list table rows depth-first and rewrite a loaded subtree, and walk a lookup without fear of a loop. The rest of this page is for when you need the precise contracts.
 ~~~
 
 ---
@@ -33146,7 +33181,15 @@ All three walks keep their own stack, so the depth of a tree is bounded by memor
 
 ### Does my function see a node's depth? {#tree-node-depth}
 
-No. No walk passes a node's depth to your function. A row that lists its ancestors, as `CategoryRow` does, has its depth as their count.
+Yes, through [the indexed form](#indexed-walks) of the walk, which passes a `Trail` beside each node. The plain forms pass the node alone, and build no trail.
+
+| You ask | The answer |
+|---|---|
+| Which version of the ancestors does it hold? | The nodes as they were before the modify, never ones your function has rewritten |
+| What does a trail cost to read? | `depth()` reads a field. `ancestors()` builds its list on each call, so calling it for every node of a deep chain takes time quadratic in the chain's length |
+| Where does `rowsIndexed` count from? | Every row a walk starts from has depth zero and no ancestors. A root is one. So is the row where the walk enters a cycle that no root reaches, although its parent is in the list |
+| Which path does `reachableIndexed` follow? | The one the walk takes, as [How is depth counted](#reachable-depth) describes |
+| When are two trails equal? | Only when they are the same object. To compare two, compare their `depth()` and `ancestors()` |
 
 ### Which lists come back? {#tree-lists}
 
@@ -33163,12 +33206,14 @@ Unmodifiable ones, as from `Traversals.forList()`:
 * **The shape of the tree picks the factory**: `nested` for a record, `rows` for a flat list, `reachable` for a lookup
 * **`nested` and `rows` write as well as read**: a write keeps the tree's shape and the list's order
 * **`reachable` only reads**: a lookup has nowhere to write children back, so its type is `Fold`
+* **The indexed forms add a `Trail`**: each node's depth, and its ancestors from the root down
 * **No depth overflows a walk, and neither `rows` nor `reachable` loops**: `rows` focuses each row once, `reachable` visits each key once, and all three keep their own stack
 ~~~
 
 ~~~admonish tip title="See Also"
 - [Traversals](traversals.md): the optic `nested` and `rows` return, and what its laws ask
 - [Folds](folds.md): the queries and aggregates a `reachable` fold supports
+- [Indexed Optics](indexed_optics.md): what else an `IndexedTraversal` and an `IndexedFold` can do
 - [Common Data Structures](common_data_structure_traversals.md): `forList` and the other ready-made traversals
 ~~~
 
@@ -34173,6 +34218,7 @@ The additional type parameter `I` represents the **index type**:
 - For `List<A>`: `I` is `Integer` (position 0, 1, 2...)
 - For `Map<K, V>`: `I` is `K` (the key type)
 - For record fields: `I` is `String` (field name)
+- For a tree: `I` is `Trail<A>` (a node's depth and ancestors), from [`TreeTraversals`](tree_traversals.md#indexed-walks)
 - Custom: Any type that makes sense for your domain
 
 ---
@@ -43822,7 +43868,7 @@ Each collection optic rebuilds its container in its own way, and several return 
 | `ListTraversals.taking(n)`, `slicing(from, to)` and the other limits | Run the function on the slice only, then copy the elements outside it by reference into one new unmodifiable list; `takingWhile` and `droppingWhile` first scan for the split point. | An empty slice returns the source itself, apart from `dropping` and `droppingLast` with `n <= 0`, which rebuild even an empty list. | `ListTraversals.slicing` |
 | `StringTraversals.chars()`, `worded()`, `lined()` | Split the string into a list, one boxed `Character` per character or a regular-expression split into words or lines, then join one new string. | A new string is joined anyway. | `StringTraversals.chars`, `StringTraversals.worded` |
 | `Traversals.partsOf(t)` | `get` collects the foci into one list through `getAll`, and `set` walks the traversal again, so a `modify` walks it twice. `sorted` and `reversed` copy that list once more, and `distinct` twice. | The traversal is still walked twice. | `Traversals.partsOf` |
-| `TreeTraversals.nested(children)`, `rows(key, parentKey)`, `reachable(key, children)` | `nested` lists the nodes parents first, traverses that list, then sets each node's children once, working back from the last. `rows` copies the list, indexes the keys in a hash set and a hash map, traverses a depth-first copy, then builds a new list with each row at its source position. `reachable` builds nothing: it keeps a set of visited keys and a stack of open lookups. | `nested` still sets every node's children, and `rows` still builds its lists and returns a new unmodifiable one. `reachable` reads, so this does not apply. | `TreeTraversals.nested`, `TreeTraversals.rows`, `TreeTraversals.reachable` |
+| `TreeTraversals.nested(children)`, `rows(key, parentKey)`, `reachable(key, children)` | `nested` lists the nodes parents first, traverses that list, then sets each node's children once, working back from the last. `rows` copies the list, indexes the keys in a hash set and a hash map, traverses a depth-first copy, then builds a new list with each row at its source position. `reachable` builds nothing: it keeps a set of visited keys and a stack of open lookups. The indexed forms walk the same way and add one `Trail` per node. | `nested` still sets every node's children, and `rows` still builds its lists and returns a new unmodifiable one. `reachable` reads, so this does not apply. | `TreeTraversals.nested`, `TreeTraversals.rows`, `TreeTraversals.reachable`, `TreeTraversals.nestedIndexed` |
 | `IndexedTraversals.forList()`, `forMap()` | Pass the index and the value to your function as two arguments, so no `Pair` is built per focus. | An empty list or map returns the source itself. | `IndexedTraversals.forList`, `IndexedTraversals.forMap` |
 | `IndexedTraversals.toIndexedList`, `IndexedTraversals.length`, `asIndexedFold()`, `iandThen` | `toIndexedList` builds one `Pair` per focus to collect the foci, and `iandThen` one per focus because its index is a pair. `length` and `asIndexedFold()` build none: like `asFold()`, they run the traversal in a constant applicative, which skips every rebuild. | Not applicable: these read. | `IndexedTraversals.toIndexedList`, `IndexedTraversal.asIndexedFold`, `IndexedTraversal.iandThen` |
 | `Setter.forList()`, `Setter.forMapValues()` | `modify` maps straight into a new list, or into a copy of the map built as `forMapValues()` builds one, with no applicative. `modifyF` collects the effects, sequences them from the right onto an immutable cons list, and builds the result once. | The collection is rebuilt anyway. | `Setter.forList`, `ConsList.sequence` |
@@ -108192,6 +108238,7 @@ Traversals cover a tree nested in a record or flat in a table's rows, and a fold
 - **`Edits.diff` compares two full values into edits that say what changed** ([#815](https://github.com/higher-kinded-j/higher-kinded-j/issues/815)). Each field that differs becomes a `Change`: a pure `Edit` that also records its path and both values. A merge after a re-read can then share a sparse PATCH's write-back, and the changes are the audit history. See [From two full values](../optics/multi_edit.md#from-two-full-values-editsdiff).
 - **`TreeTraversals` reaches every node of a tree** ([#811](https://github.com/higher-kinded-j/higher-kinded-j/issues/811), [#1849](https://github.com/higher-kinded-j/higher-kinded-j/issues/1849)). `nested` traverses a record that holds a list of its own type, `rows` a flat list of rows that name their parent, and `reachable` folds over the nodes a lookup reaches. None overflows the stack on a deep tree, and no cycle makes `rows` or `reachable` loop. See [Tree Traversals](../optics/tree_traversals.md).
 - **`TreeTraversals.transform` rewrites a nested tree from the leaves up** ([#1861](https://github.com/higher-kinded-j/higher-kinded-j/issues/1861)). The function sees each node holding its rewritten children, which `nested` cannot give it. It is a function beside the optics, not an optic.
+- **A tree walk can tell your function where each node sits** ([#1850](https://github.com/higher-kinded-j/higher-kinded-j/issues/1850)). `TreeTraversals.nestedIndexed`, `rowsIndexed` and `reachableIndexed` walk as the plain forms do, and pass a `Trail` beside each node. It gives the node's `depth()` and its `ancestors()`, root first, so an indented listing needs no recursion of your own. See [Where a node sits](../optics/tree_traversals.md#indexed-walks).
 - **`Traversals.modify` returns a non-null structure for a non-null one** ([#1095](https://github.com/higher-kinded-j/higher-kinded-j/issues/1095)), as do `sorted`, `reversed`, `distinct` and `IndexedTraversals.imodify`, so a nullness checker no longer flags reading the result.
 - **Generated optics leave off type-use annotations the classpath's version cannot take** ([#1749](https://github.com/higher-kinded-j/higher-kinded-j/issues/1749)). One leaving a member of a missing type to its default used to fail the generated file, as did one whose `@Target` leaves out `TYPE_USE` or names an `ElementType` constant this JDK lacks. Each is now left off. See [Production Readiness](../optics/production_readiness.md#build-time-impact).
 - **Generated optics leave off a type-use annotation whose class value its member no longer takes** ([#1585](https://github.com/higher-kinded-j/higher-kinded-j/issues/1585)). A record compiled against another version of the annotation, whose `Class` member now has a narrower bound, gave optics that did not compile. The annotation is now left off. A generator plugin gets the same through `GenerationContext`. See [Build-time impact](../optics/production_readiness.md#build-time-impact).
