@@ -14464,7 +14464,7 @@ Practise the whole chapter in the [Resilience Patterns Tutorials](../tutorials/r
 - When to use fixed, exponential, linear, or jittered delays
 - How to filter retries by exception type
 - How a failure such as a server's `Retry-After` can choose the wait before the next attempt
-- How to monitor retry attempts with `RetryEvent`
+- How to monitor retry attempts with `RetryEvent`, and every policy's with a `RetryObserver`
 - How retry integrates with `VTask` and every Path carrier (`IOPath`, `VTaskPath`, `VResultPath`, and the eager `EitherPath`)
 - Why a business `Left` is never retried, and how to opt selected transient errors into retry
 ~~~
@@ -14778,7 +14778,7 @@ sealed interface OrderError {
 }
 ```
 
-A policy given `delayFrom(RetryAfterHint::read)` then reads such a `Left` on the plain typed `withRetry`, as it reads a failure. The `Left` reaches the policy's hint as an internal exception that implements `RetryAfterHint`, so a hint of your own should test with `instanceof` rather than cast:
+A policy given `delayFrom(RetryAfterHint::read)` then reads such a `Left` on the plain typed `withRetry`, as it reads a failure. The `Left` reaches the policy's hint as an exception that implements `RetryAfterHint` and `RetrySignal`, so a hint of your own should test with `instanceof` rather than cast:
 
 <!-- verify -->
 ```java
@@ -14843,6 +14843,34 @@ RetryPolicy monitored = RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1))
 | `timestamp()` | `Instant` | When this event occurred |
 | `delaySource()` | `DelaySource` | `BACKOFF` when the schedule set the wait, `HINT` when the failure's hint did |
 
+A selected `Left` reaches the listener as an exception that implements `RetrySignal`, whose `selected()` gives the typed error.
+
+### Watching Every Retry {#watching-every-retry}
+
+A listener belongs to one policy, and nobody tells it that the attempts ran out. For metrics, register a `RetryObserver` once at start-up. It sees the retries of every policy in the JVM:
+
+<!-- verify -->
+```java
+Retry.Observation observation = Retry.observe(new RetryObserver() {
+    @Override
+    public void onRetry(RetryEvent event) {
+        metrics.incrementRetryCount(event.attemptNumber());
+    }
+
+    @Override
+    public void onExhausted(int attempts, Throwable lastException) {
+        log.error("Gave up after {} attempts: {}", attempts, lastException.getMessage());
+    }
+});
+
+// At shutdown
+observation.close();
+```
+
+`onExhausted` runs when the last attempt fails in a way the policy retries, even when the caller then gets a `Left` or a fallback. A retry stopped with attempts left, by an interrupt or an open circuit, does not count. An open circuit's rejection on the last attempt does. An exception an observer throws is dropped, so it does not change the retry. But an `InterruptedException`, thrown or among the causes, stops the retry with the interrupt status set, and an `Error` reaches the retry's caller. An observer must not itself retry through the library, or it is told of its own retries.
+
+With Spring Boot Actuator on the classpath, the starter registers one for you, and [counts retries in Micrometer](../spring/spring_boot_integration.md#monitoring-with-spring-boot-actuator).
+
 ---
 
 ## Composing Retry with Other Patterns
@@ -14882,6 +14910,7 @@ VTask<Data> robust = Retry.retryTask(
 | Custom predicate | `.retryIf(ex -> ...)` |
 | Let the failure choose the wait | `.delayFrom(RetryAfterHint::read)` |
 | Monitor retries | `.onRetry(event -> ...)` |
+| Watch every policy's retries | `Retry.observe(observer)` |
 | Apply to VTask | `Retry.retryTask(task, policy)` |
 | Apply to IOPath / VTaskPath / VResultPath | `path.withRetry(policy)` |
 | Wrap an eager EitherPath step | `EitherPath.withRetry(() -> step(), policy)` |
@@ -99909,6 +99938,7 @@ The starter automatically tracks:
 - **EffectBoundary metrics:** Free-program execution counts and durations (via `ObservableEffectBoundary`)
 - **Thread pool health:** Active threads, queue size, saturation (requires a `hkjAsyncExecutor` bean)
 - **Resilience metrics:** Each `CircuitBreaker` bean's state and calls by outcome, and each `Bulkhead` bean's active calls and free permits, tagged with the bean's name
+- **Retry metrics:** `hkj.retry.retries` counts the attempts that failed and were to be tried again, and `hkj.retry.exhausted` the retries that ran out of attempts, tagged with the error's type
 - **Circuit breaker health:** Each breaker's status and call counts (requires a `CircuitBreaker` bean)
 
 ### Custom HKJ Endpoint
@@ -107969,6 +107999,7 @@ Traversals cover a tree nested in a record or flat in a table's rows, and a fold
 - **A handler timeout of 0 means no timeout** ([#1804](https://github.com/higher-kinded-j/higher-kinded-j/issues/1804)). `hkj.virtual-threads.stream-timeout-ms`, `hkj.virtual-threads.default-timeout-ms` and `hkj.async.default-timeout-ms` set to 0 used to fall back to the server's async timeout, 30 seconds in Tomcat, so a stream meant to run until it ended was cut off. Each handler now gives the request its own timeout, 0 included.
 - **A `VStreamPath` event stays on its `data:` line when the `JsonMapper` indents** ([#1805](https://github.com/higher-kinded-j/higher-kinded-j/issues/1805)). With `spring.jackson.serialization.indent-output: true`, each event's JSON spread over several lines, and a browser's `EventSource` read only the first. Events are now written without indentation; other JSON responses keep the setting.
 - **Circuit breakers and bulkheads report to Micrometer** ([#1748](https://github.com/higher-kinded-j/higher-kinded-j/issues/1748)). Each `CircuitBreaker` bean gets a state gauge, a call counter by outcome and a count of its changes of state. Each `Bulkhead` bean gets gauges of its active calls and free permits. Every meter is tagged with the bean's name. See [Monitoring with Spring Boot Actuator](../spring/spring_boot_integration.md#monitoring-with-spring-boot-actuator).
+- **Retries report to Micrometer** ([#808](https://github.com/higher-kinded-j/higher-kinded-j/issues/808)). `hkj.retry.retries` counts the attempts that failed and were to be tried again, and `hkj.retry.exhausted` the retries that ran out of attempts. Both are tagged with the error's type, and cover every policy, with no listener to add. They need Spring Boot Actuator on the classpath. Outside Spring, `Retry.observe` takes a `RetryObserver`. See [Watching Every Retry](../resilience/retry.md#watching-every-retry).
 - **A `VStreamPath`, `VTaskPath` or `CompletableFuturePath` response that meets an `Error` answers at once** ([#1917](https://github.com/higher-kinded-j/higher-kinded-j/issues/1917)). An `Error`, such as a class missing at run time, used to leave the client waiting until the timeout, or for good with a timeout of 0. This covers one a stream fails with, and one thrown while any of the three is written.
 - **Gradle's incremental build handles a client that is, or names, a type another processor writes** ([#1876](https://github.com/higher-kinded-j/higher-kinded-j/issues/1876)). The `@HkjHttpClient` processor failed with a `NullPointerException`, or reported the type as one no round resolved. It now generates the client, or refuses it with cause and remedy. See [Incremental compilation](../tooling/manual_setup.md#incremental-compilation).
 - **A health indicator reports each circuit breaker** ([#1747](https://github.com/higher-kinded-j/higher-kinded-j/issues/1747)). An application with `CircuitBreaker` beans gets an `hkjCircuitBreaker` health component, listing each breaker under its bean name with its status and call counts. An open breaker leaves it `UP` by default, and `hkj.actuator.circuit-breaker-open-status` reports it as another status. See [Monitoring with Spring Boot Actuator](../spring/spring_boot_integration.md#monitoring-with-spring-boot-actuator).
