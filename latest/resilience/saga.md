@@ -1,3 +1,5 @@
+<!-- description: Undo the completed steps of a multi-step Java operation with a saga: each step is declared with its compensation, and a failure runs the compensations newest first. -->
+
 # Saga: Undoing What Cannot Be Undone
 
 ~~~admonish info title="What You'll Learn"
@@ -14,18 +16,45 @@ Some operations span multiple services. An e-commerce order might charge a payme
 
 This is the saga pattern: each forward step registers a corresponding *compensation* action. On failure, compensations execute in reverse order to restore the system to a consistent state.
 
-## Saga vs Resource
+~~~admonish example title="See Example Code"
+**The order-service code on this page is [ResilienceBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/resilience/ResilienceBook.java) and its [ResilienceBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/resilience/ResilienceBookTest.java)** - the page includes them directly, so they are compiled and tested with the library.
+~~~
 
-Both manage cleanup, but for different purposes:
+## In use: a charge to give back {#in-use}
 
-| | Saga | Resource |
-|---|------|----------|
-| **Cleanup** | Business logic (refund, release, cancel) | Infrastructure (close file, release connection) |
-| **Order** | Reverse order of completion | LIFO stack |
-| **Depends on** | What the forward step produced | Fixed cleanup action |
-| **Scope** | Distributed transactions | Single resource lifecycle |
+The order service charges the card, then stores the order as paid. If the store fails, the customer has paid for an order the service does not hold, and no rollback reaches the payment gateway. The step that can undo the charge is a refund, so the charge is declared together with it:
 
-Use `Resource` for files, connections, and locks. Use `Saga` for multi-step business workflows where each step's undo depends on what that step accomplished.
+```java
+  // Charge, then store the order as paid. If the store fails, the charge is refunded.
+  // The store is the last step, so nothing after it can fail and it needs no undo
+  static Saga<Order> payAndStore(
+      PaymentGateway gateway, Refunds refunds, JpaOrders orders, Order order) {
+    return SagaBuilder.start()
+        .step("charge", VTask.of(() -> chargeOrThrow(gateway, order)), refunds::refund)
+        .stepNoCompensation("store", receipt -> VTask.of(() -> orders.save(paid(order))))
+        .build();
+  }
+
+```
+
+A test holds it with a store that cannot be written to. The saga reports which step failed, and the one charge is refunded:
+
+```java
+    StubGateway gateway = StubGateway.accepting();
+    Refunds refunds = new Refunds();
+    JpaOrders failingStore = new FailingStore();
+
+    Either<SagaError, Order> result =
+        payAndStore(gateway, refunds, failingStore, ORDER).runSafe().run();
+
+    assertThat(result.isLeft()).isTrue();
+    assertThat(result.getLeft().failedStep()).isEqualTo("store");
+    assertThat(result.getLeft().allCompensationsSucceeded()).isTrue();
+    assertThat(gateway.charges()).isEqualTo(1);
+    assertThat(refunds.refunded()).hasSize(1); // the one charge, given back
+```
+
+A charge that times out is a different problem: nobody knows whether it happened, so there is nothing yet to refund. The "A Timeout Is Not a Rollback" box under [Choosing Per Step, Not Per Workflow](combined.md#choosing-per-step-not-per-workflow) covers that case.
 
 ## The Flow
 
@@ -50,6 +79,19 @@ Key points:
 - Stock was reserved successfully, so its compensation releases the reservation
 - Payment was charged successfully, so its compensation issues a refund
 - Compensations run in **reverse** order: stock first, then payment
+
+## Saga vs Resource
+
+Both manage cleanup, but for different purposes:
+
+| | Saga | Resource |
+|---|------|----------|
+| **Cleanup** | Business logic (refund, release, cancel) | Infrastructure (close file, release connection) |
+| **Order** | Reverse order of completion | LIFO stack |
+| **Depends on** | What the forward step produced | Fixed cleanup action |
+| **Scope** | Distributed transactions | Single resource lifecycle |
+
+Use `Resource` for files, connections, and locks. Use `Saga` for multi-step business workflows where each step's undo depends on what that step accomplished.
 
 ## Creating a Saga
 
@@ -229,6 +271,19 @@ if (error.allCompensationsSucceeded()) {
 }
 ```
 
+## Saga Factory Methods
+
+| Method | Description |
+|--------|-------------|
+| `Saga.of(action, consumer)` | Single step with synchronous compensation |
+| `Saga.of(action, function)` | Single step with async compensation (VTask) |
+| `Saga.noCompensation(action)` | Single step with no compensation |
+| `saga.andThen(fn)` | Chain another saga step |
+| `saga.map(fn)` | Transform the final result |
+| `saga.flatMap(fn)` | Chain with another saga |
+
+## The fine print {#the-fine-print}
+
 ~~~admonish warning title="Compensation Is Best-Effort"
 All compensations are attempted even if some fail. The saga does not stop compensating
 on the first compensation failure. This maximises the chance of restoring consistency,
@@ -240,17 +295,6 @@ Each compensation runs with the thread's interrupt status cleared, and the
 status is restored afterwards. So when a step fails with the thread left
 interrupted by a cancellation, such as a `Scope` timeout, a refund that makes a
 blocking call is not cut short.
-
-## Saga Factory Methods
-
-| Method | Description |
-|--------|-------------|
-| `Saga.of(action, consumer)` | Single step with synchronous compensation |
-| `Saga.of(action, function)` | Single step with async compensation (VTask) |
-| `Saga.noCompensation(action)` | Single step with no compensation |
-| `saga.andThen(fn)` | Chain another saga step |
-| `saga.map(fn)` | Transform the final result |
-| `saga.flatMap(fn)` | Chain with another saga |
 
 ~~~admonish info title="Key Takeaways"
 * **Each completed step registers an undo**: compensations run in reverse order over the steps that finished. A `stepNoCompensation` step's undo does nothing, and `SagaError` lists it as succeeded. The failed step, and anything its action did before failing, have nothing to undo

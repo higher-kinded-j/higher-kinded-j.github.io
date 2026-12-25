@@ -14457,6 +14457,8 @@ Practise the whole chapter in the [Resilience Patterns Tutorials](../tutorials/r
 
 <!-- Source: resilience/retry.md -->
 
+<!-- description: Retry a call that fails now and then in Java with a RetryPolicy: how many attempts, how long between them, which failures count, and why a typed business error is never retried. -->
+
 # Retry: Patience as Policy
 
 ~~~admonish info title="What You'll Learn"
@@ -14473,161 +14475,45 @@ Practise the whole chapter in the [Resilience Patterns Tutorials](../tutorials/r
 
 Networks are unreliable. Services restart. Databases hiccup during failover. Most of these failures are transient: the same request that failed at 14:32:07.003 would have succeeded at 14:32:07.250. A retry policy encodes the belief that patience will be rewarded, whilst also setting a limit on how much patience to exercise.
 
-## RetryPolicy
+~~~admonish example title="See Example Code"
+**The order-service code on this page is [ResilienceBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/resilience/ResilienceBook.java) and its [ResilienceBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/resilience/ResilienceBookTest.java)** - the page includes them directly, so they are compiled and tested with the library.
+~~~
 
-`RetryPolicy` is an immutable configuration object that describes how to retry: how many times, how long to wait, and which failures are worth retrying.
+## In use: a courier's quote {#in-use}
 
-### Factory Methods
+The order service asks a courier for a delivery quote, and the courier's API drops the odd request. Asking again is harmless, since a quote changes nothing at the courier, so the call earns a retry:
 
-<!-- verify -->
 ```java
-// Fixed delay: same wait between every attempt
-RetryPolicy fixed = RetryPolicy.fixed(3, Duration.ofMillis(100));
-// Waits between the 3 attempts: 100ms, 100ms (no wait after the final attempt)
-
-// Exponential backoff: doubling delays
-RetryPolicy exponential = RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1));
-// Waits between the 5 attempts: 1s, 2s, 4s, 8s
-// (the factory caps delays at 5 minutes; adjust with withMaxDelay, below)
-
-// Exponential with jitter: randomised to prevent thundering herd
-RetryPolicy jittered = RetryPolicy.exponentialBackoffWithJitter(5, Duration.ofSeconds(1));
-// Waits: 1s, then random in [0, 2s], [0, 4s], [0, 8s]
-// (the first delay is fixed; full jitter applies from the second)
-
-// Linear backoff: delays increase by a fixed increment
-RetryPolicy linear = RetryPolicy.linear(5, Duration.ofMillis(200));
-// Waits between the 5 attempts: 200ms, 400ms, 600ms, 800ms
-
-// No retry: fail immediately
-RetryPolicy none = RetryPolicy.noRetry();
-```
-
-### Choosing a Backoff Strategy
+  // A quote is safe to ask for again, so it earns a retry: three attempts, a moment apart
+  static VTaskPath<BigDecimal> quote(Courier courier, Order order) {
+    return Path.vtask(() -> courier.quote(order))
+        .withRetry(RetryPolicy.fixed(3, Duration.ofMillis(20)).retryOn(IOException.class));
+  }
 
 ```
-    Fixed           Exponential        Exponential         Linear
-    (predictable)   (aggressive)       + Jitter            (gentle)
-                                       (distributed)
 
-    ──X──X──X──     ──X─X──X────X──    ──X─X───X──X────   ──X──X───X────X──
-      │  │  │         │ │  │    │        │ │   │  │         │  │   │    │
-    100 100 100     100 200 400 800    ~100 ~200 ~400 ~800  200 400 600 800
-    ms  ms  ms      ms  ms  ms  ms     ms   ms   ms   ms   ms  ms  ms  ms
-```
+The policy is a value: three attempts in all, a fixed wait between them, and only for an `IOException`. `withRetry` wraps the call, and nothing runs until the path does. A test holds the count, with a courier that cannot be reached twice and then answers:
 
-| Strategy | Best for | Risk |
-|----------|----------|------|
-| Fixed | Known recovery time (e.g., lock contention) | Can overwhelm a recovering service |
-| Exponential | Unknown recovery time | Slow convergence for quick recoveries |
-| Exponential + Jitter | Multiple clients retrying the same service | Slightly less predictable |
-| Linear | Gentle ramp-up, moderate recovery times | Slower backoff than exponential |
-
-### Configuration
-
-Policies are immutable. Configuration methods return new instances:
-
-<!-- verify -->
 ```java
-RetryPolicy policy = RetryPolicy.exponentialBackoff(5, Duration.ofMillis(100))
-    .withMaxDelay(Duration.ofSeconds(30))   // Cap the maximum wait
-    .retryOn(IOException.class);             // Only retry I/O errors
+    FlakyCourier courier = new FlakyCourier(2); // unreachable twice, then answers
+
+    assertThat(quote(courier, ORDER).unsafeRun()).isEqualByComparingTo("3.50");
+    assertThat(courier.asked()).isEqualTo(3);
 ```
 
-#### Custom Retry Predicates
+When the courier never answers, the retry stops after its third attempt and throws a `RetryExhaustedException`:
 
-<!-- verify -->
 ```java
-RetryPolicy selective = RetryPolicy.fixed(3, Duration.ofMillis(100))
-    .retryIf(ex ->
-        ex instanceof IOException
-        || ex instanceof TimeoutException
-        || (ex instanceof HttpException http && http.statusCode() >= 500));
+    FlakyCourier courier = new FlakyCourier(Integer.MAX_VALUE);
+
+    assertThatThrownBy(() -> quote(courier, ORDER).unsafeRun())
+        .isInstanceOf(RetryExhaustedException.class);
+    assertThat(courier.asked()).isEqualTo(3); // three attempts in all, not three retries
 ```
 
-#### The Builder
+The charge in the same service gets no retry at all: the "Never Retry a Non-Idempotent Step" box under [Railway-Aware Retry on Typed Carriers](#railway-aware-retry-on-typed-carriers) says why.
 
-For complex policies, the builder offers full control:
-
-<!-- verify -->
-```java
-RetryPolicy policy = RetryPolicy.builder()
-    .maxAttempts(5)
-    .initialDelay(Duration.ofMillis(100))
-    .backoffMultiplier(2.0)
-    .maxDelay(Duration.ofSeconds(30))
-    .useJitter(true)
-    .retryOn(IOException.class)
-    .onRetry(event -> log.warn("Retry #{}: {}",
-        event.attemptNumber(), event.lastException().getMessage()))
-    .build();
-```
-
----
-
-## Using Retry
-
-### Direct Execution
-
-The `Retry` utility class executes an operation immediately with retry:
-
-<!-- verify -->
-```java
-String response = Retry.execute(policy, () -> httpClient.get(url));
-
-// Convenience methods
-String fast = Retry.withExponentialBackoff(3, Duration.ofMillis(100),
-    () -> httpClient.get(url));
-
-String fixed = Retry.withFixedDelay(3, Duration.ofMillis(100),
-    () -> httpClient.get(url));
-```
-
-### VTask-Native Retry
-
-For lazy, composable retry, use `Retry.retryTask()`:
-
-<!-- verify -->
-```java
-// Wrap any VTask with retry
-VTask<String> resilient = Retry.retryTask(
-    VTask.of(() -> httpClient.get(url)),
-    RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(200))
-        .retryOn(IOException.class));
-
-// Simple form with default exponential backoff
-VTask<String> resilient2 = Retry.retryTask(
-    VTask.of(() -> httpClient.get(url)),
-    RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)));
-```
-
-Both forms return a lazy `VTask`. Nothing executes until you call `run()`, `runSafe()`, or `runAsync()`. The policy's predicate sees the exception the task threw, so `retryOn(IOException.class)` retries a task that throws `IOException`.
-
-### Retry with Fallback
-
-<!-- verify -->
-```java
-VTask<String> withFallback = Retry.retryTaskWithFallback(
-    VTask.of(() -> httpClient.get(url)),
-    RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)),
-    lastError -> "default response");
-```
-
-The fallback runs when the attempts run out, and when an open circuit's `CircuitOpenException` stops the retry, so a call behind a breaker still gets its default.
-
-### Retry with Recovery Task
-
-<!-- verify -->
-```java
-VTask<String> withRecovery = Retry.retryTaskWithRecovery(
-    VTask.of(() -> primaryService.get(url)),
-    RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)),
-    lastError -> VTask.of(() -> backupService.get(url)));
-```
-
-The recovery runs in the same two cases: the attempts ran out, or an open circuit stopped the retry.
-
-### Path-Native Retry
+## Retry on a Path {#path-native-retry}
 
 Retry wraps a **computation**. On the lazy Path carriers (where the computation has not yet run), `withRetry` chains as an instance method:
 
@@ -14721,7 +14607,95 @@ Internally both typed carriers are backed by one shared railway-aware retry impl
 Retry re-invokes the whole step. Wrapping a step with side effects that must happen at most once (a payment, an email, an inventory *commit*) risks performing them twice: an attempt can succeed remotely and still throw on the way back. Confine retry to idempotent steps (reads, validations, reservations that can safely be re-issued) and give everything else a single attempt. See [Combined Patterns](combined.md#path-native-resilience-per-step-protection) for a worked per-step example. A generated HTTP client knows which of its calls are idempotent, and [repeats only those](../spring/declarative_http_clients.md#retrying-what-is-safe-to-repeat).
 ~~~
 
----
+## RetryPolicy
+
+`RetryPolicy` is an immutable configuration object that describes how to retry: how many times, how long to wait, and which failures are worth retrying.
+
+### Factory Methods
+
+<!-- verify -->
+```java
+// Fixed delay: same wait between every attempt
+RetryPolicy fixed = RetryPolicy.fixed(3, Duration.ofMillis(100));
+// Waits between the 3 attempts: 100ms, 100ms (no wait after the final attempt)
+
+// Exponential backoff: doubling delays
+RetryPolicy exponential = RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1));
+// Waits between the 5 attempts: 1s, 2s, 4s, 8s
+// (the factory caps delays at 5 minutes; adjust with withMaxDelay, below)
+
+// Exponential with jitter: randomised to prevent thundering herd
+RetryPolicy jittered = RetryPolicy.exponentialBackoffWithJitter(5, Duration.ofSeconds(1));
+// Waits: 1s, then random in [0, 2s], [0, 4s], [0, 8s]
+// (the first delay is fixed; full jitter applies from the second)
+
+// Linear backoff: delays increase by a fixed increment
+RetryPolicy linear = RetryPolicy.linear(5, Duration.ofMillis(200));
+// Waits between the 5 attempts: 200ms, 400ms, 600ms, 800ms
+
+// No retry: fail immediately
+RetryPolicy none = RetryPolicy.noRetry();
+```
+
+### Choosing a Backoff Strategy
+
+```
+    Fixed           Exponential        Exponential         Linear
+    (predictable)   (aggressive)       + Jitter            (gentle)
+                                       (distributed)
+
+    ──X──X──X──     ──X─X──X────X──    ──X─X───X──X────   ──X──X───X────X──
+      │  │  │         │ │  │    │        │ │   │  │         │  │   │    │
+    100 100 100     100 200 400 800    ~100 ~200 ~400 ~800  200 400 600 800
+    ms  ms  ms      ms  ms  ms  ms     ms   ms   ms   ms   ms  ms  ms  ms
+```
+
+| Strategy | Best for | Risk |
+|----------|----------|------|
+| Fixed | Known recovery time (e.g., lock contention) | Can overwhelm a recovering service |
+| Exponential | Unknown recovery time | Slow convergence for quick recoveries |
+| Exponential + Jitter | Multiple clients retrying the same service | Slightly less predictable |
+| Linear | Gentle ramp-up, moderate recovery times | Slower backoff than exponential |
+
+### Configuration
+
+Policies are immutable. Configuration methods return new instances:
+
+<!-- verify -->
+```java
+RetryPolicy policy = RetryPolicy.exponentialBackoff(5, Duration.ofMillis(100))
+    .withMaxDelay(Duration.ofSeconds(30))   // Cap the maximum wait
+    .retryOn(IOException.class);             // Only retry I/O errors
+```
+
+#### Custom Retry Predicates
+
+<!-- verify -->
+```java
+RetryPolicy selective = RetryPolicy.fixed(3, Duration.ofMillis(100))
+    .retryIf(ex ->
+        ex instanceof IOException
+        || ex instanceof TimeoutException
+        || (ex instanceof HttpException http && http.statusCode() >= 500));
+```
+
+#### The Builder
+
+For complex policies, the builder offers full control:
+
+<!-- verify -->
+```java
+RetryPolicy policy = RetryPolicy.builder()
+    .maxAttempts(5)
+    .initialDelay(Duration.ofMillis(100))
+    .backoffMultiplier(2.0)
+    .maxDelay(Duration.ofSeconds(30))
+    .useJitter(true)
+    .retryOn(IOException.class)
+    .onRetry(event -> log.warn("Retry #{}: {}",
+        event.attemptNumber(), event.lastException().getMessage()))
+    .build();
+```
 
 ## Letting the Failure Choose the Delay {#letting-the-failure-choose-the-delay}
 
@@ -14792,31 +14766,6 @@ VResultPath<OrderError, Reservation> resilient =
 
 Implementing the interface makes the error type depend on `hkj-core`. An error type in a module that should not depend on it gives its wait through a function instead.
 
----
-
-## Handling Exhausted Retries
-
-When all attempts fail, `RetryExhaustedException` is thrown with the last failure as its cause, unless that failure is an open circuit's rejection, which is rethrown as is:
-
-<!-- verify -->
-```java
-try {
-    resilient.run();
-} catch (RetryExhaustedException e) {
-    log.error("All {} retries failed: {}", e.getAttempts(), e.getMessage());
-    Throwable lastFailure = e.getCause();
-    // Handle the last failure specifically
-}
-```
-
-An interrupt ends the retry early, whatever the policy's predicate. An attempt that throws an `InterruptedException`, bare or as `VTask.run()` wraps it in a `VTaskExecutionException`, is not run again, and the exception reaches you as thrown, as it would with no retry. A thread interrupted before the next attempt stops the retry too: the interrupt status is set, and `RetryExhaustedException` is thrown with the last attempt's exception as its cause. So does an attempt whose exception, of another kind, holds an `InterruptedException` among its causes, though the attempt cleared the interrupt status: the status is set again. So a [`Scope`](../monads/vtask_scope.md) that cancels a retried task does not wait for further attempts. After an interrupt a recovery task does not start, since a cancelled retry starts no new work. A fallback, or a `bracketOutcome` `onDefect` that maps `InterruptedException`, can check `Thread.currentThread().isInterrupted()` to tell this cancellation from exhaustion.
-
-### When a timeout stops a retry {#timeout-during-back-off}
-
-When `withTimeout` stops a retry during back-off, the `TimeoutException` keeps the last attempt's failure as suppressed. It drops the interrupted retry's report, including the attempt count and interruption message. A stopped wait for a bulkhead permit counts as part of the timeout's cancellation. In both cases, failures from cleanup, such as a failed rollback, are kept. When the caller interrupts a timed task instead, the timeout is not cancelling, so the retry's report is kept whole, as suppressed on the `InterruptedException`.
-
----
-
 ## Monitoring with RetryEvent
 
 The `onRetry` listener receives a `RetryEvent` before each retry attempt:
@@ -14871,9 +14820,71 @@ observation.close();
 
 With Spring Boot Actuator on the classpath, the starter registers one for you, and [counts retries in Micrometer](../spring/spring_boot_integration.md#monitoring-with-spring-boot-actuator).
 
----
+## On a `VTask`: the `Retry` class {#using-retry}
 
-## Composing Retry with Other Patterns
+A Path's `withRetry` is built on the `Retry` class, which works on a `VTask` or a plain call. Reach for it where there is no Path.
+
+### Direct Execution
+
+The `Retry` utility class executes an operation immediately with retry:
+
+<!-- verify -->
+```java
+String response = Retry.execute(policy, () -> httpClient.get(url));
+
+// Convenience methods
+String fast = Retry.withExponentialBackoff(3, Duration.ofMillis(100),
+    () -> httpClient.get(url));
+
+String fixed = Retry.withFixedDelay(3, Duration.ofMillis(100),
+    () -> httpClient.get(url));
+```
+
+### VTask-Native Retry
+
+For lazy, composable retry, use `Retry.retryTask()`:
+
+<!-- verify -->
+```java
+// Wrap any VTask with retry
+VTask<String> resilient = Retry.retryTask(
+    VTask.of(() -> httpClient.get(url)),
+    RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(200))
+        .retryOn(IOException.class));
+
+// Simple form with default exponential backoff
+VTask<String> resilient2 = Retry.retryTask(
+    VTask.of(() -> httpClient.get(url)),
+    RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)));
+```
+
+Both forms return a lazy `VTask`. Nothing executes until you call `run()`, `runSafe()`, or `runAsync()`. The policy's predicate sees the exception the task threw, so `retryOn(IOException.class)` retries a task that throws `IOException`.
+
+### Retry with Fallback
+
+<!-- verify -->
+```java
+VTask<String> withFallback = Retry.retryTaskWithFallback(
+    VTask.of(() -> httpClient.get(url)),
+    RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)),
+    lastError -> "default response");
+```
+
+The fallback runs when the attempts run out, and when an open circuit's `CircuitOpenException` stops the retry, so a call behind a breaker still gets its default.
+
+### Retry with Recovery Task
+
+<!-- verify -->
+```java
+VTask<String> withRecovery = Retry.retryTaskWithRecovery(
+    VTask.of(() -> primaryService.get(url)),
+    RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)),
+    lastError -> VTask.of(() -> backupService.get(url)));
+```
+
+The recovery runs in the same two cases: the attempts ran out, or an open circuit stopped the retry.
+
+### Composing Retry with Other Patterns
 
 Retry composes naturally with other resilience patterns and effect combinators:
 
@@ -14894,8 +14905,6 @@ VTask<Data> robust = Retry.retryTask(
         return Data.empty();
     });
 ```
-
----
 
 ## Quick Reference
 
@@ -14920,6 +14929,29 @@ VTask<Data> robust = Retry.retryTask(
 | Retry with fallback | `Retry.retryTaskWithFallback(task, policy, fallbackFn)` |
 | Retry with recovery | `Retry.retryTaskWithRecovery(task, policy, recoveryFn)` |
 
+## The fine print {#the-fine-print}
+
+### Handling Exhausted Retries {#handling-exhausted-retries}
+
+When all attempts fail, `RetryExhaustedException` is thrown with the last failure as its cause, unless that failure is an open circuit's rejection, which is rethrown as is:
+
+<!-- verify -->
+```java
+try {
+    resilient.run();
+} catch (RetryExhaustedException e) {
+    log.error("All {} retries failed: {}", e.getAttempts(), e.getMessage());
+    Throwable lastFailure = e.getCause();
+    // Handle the last failure specifically
+}
+```
+
+An interrupt ends the retry early, whatever the policy's predicate. An attempt that throws an `InterruptedException`, bare or as `VTask.run()` wraps it in a `VTaskExecutionException`, is not run again, and the exception reaches you as thrown, as it would with no retry. A thread interrupted before the next attempt stops the retry too: the interrupt status is set, and `RetryExhaustedException` is thrown with the last attempt's exception as its cause. So does an attempt whose exception, of another kind, holds an `InterruptedException` among its causes, though the attempt cleared the interrupt status: the status is set again. So a [`Scope`](../monads/vtask_scope.md) that cancels a retried task does not wait for further attempts. After an interrupt a recovery task does not start, since a cancelled retry starts no new work. A fallback, or a `bracketOutcome` `onDefect` that maps `InterruptedException`, can check `Thread.currentThread().isInterrupted()` to tell this cancellation from exhaustion.
+
+### When a timeout stops a retry {#timeout-during-back-off}
+
+When `withTimeout` stops a retry during back-off, the `TimeoutException` keeps the last attempt's failure as suppressed. It drops the interrupted retry's report, including the attempt count and interruption message. A stopped wait for a bulkhead permit counts as part of the timeout's cancellation. In both cases, failures from cleanup, such as a failed rollback, are kept. When the caller interrupts a timed task instead, the timeout is not cancelling, so the retry's report is kept whole, as suppressed on the `InterruptedException`.
+
 ~~~admonish info title="Key Takeaways"
 * **A policy is a value**: immutable `RetryPolicy` objects describe attempts, backoff, and which failures are worth retrying; jitter prevents synchronised thundering herds
 * **Retry wraps a computation**: instance-chained `withRetry` on the lazy carriers, static on the eager `EitherPath`
@@ -14941,6 +14973,8 @@ VTask<Data> robust = Retry.retryTask(
 
 <!-- Source: resilience/circuit_breaker.md -->
 
+<!-- description: Stop calling a Java dependency that is down with a circuit breaker: it opens after repeated failures, turns calls away at once, probes for recovery, and never counts a typed business error. -->
+
 # Circuit Breaker: Learning When to Stop
 
 ~~~admonish info title="What You'll Learn"
@@ -14957,6 +14991,57 @@ VTask<Data> robust = Retry.retryTask(
 A retry policy assumes that trying again will eventually work. Sometimes it will not. If the database is down, retrying every 200 milliseconds for the next 30 seconds just generates 150 doomed requests. The service needs time to recover, and hammering it with traffic makes recovery harder.
 
 A circuit breaker solves this by tracking recent failures and, when enough accumulate, *stopping* calls entirely for a cooling-off period. After the period expires, it cautiously lets probe requests through, as many at once as the successes it still needs (one by default), and turns the rest away. If the probes succeed, normal traffic resumes. If one fails, the circuit re-opens.
+
+~~~admonish example title="See Example Code"
+**The order-service code on this page is [ResilienceBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/resilience/ResilienceBook.java) and its [ResilienceBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/resilience/ResilienceBookTest.java)** - the page includes them directly, so they are compiled and tested with the library.
+~~~
+
+## In use: a courier that has gone down {#in-use}
+
+The order service asks a courier for a quote. When the courier is down, each call waits and fails, and callers queue behind it. One breaker, shared by every call to that courier, notices the failures and stops asking:
+
+```java
+  // One breaker for the courier, shared by every call to it
+  static VTaskPath<BigDecimal> quoteGuarded(Courier courier, CircuitBreaker breaker, Order order) {
+    return Path.vtask(() -> courier.quote(order)).withCircuitBreaker(breaker);
+  }
+
+```
+
+A test holds what "stops asking" means. The breaker opens at its second failure, and the third call is turned away with a `CircuitOpenException` before it reaches the courier:
+
+```java
+    CircuitBreaker breaker =
+        CircuitBreaker.create(
+            CircuitBreakerConfig.builder()
+                .failureThreshold(2) // open after two failures in a row
+                .openDuration(Duration.ofMinutes(1)) // and stay open for a minute
+                .build());
+    FlakyCourier courier = new FlakyCourier(Integer.MAX_VALUE);
+
+    quoteGuarded(courier, breaker, ORDER).runSafe(); // first failure
+    quoteGuarded(courier, breaker, ORDER).runSafe(); // second failure: the circuit opens
+
+    assertThat(breaker.currentStatus()).isEqualTo(CircuitBreaker.Status.OPEN);
+    assertThatThrownBy(() -> quoteGuarded(courier, breaker, ORDER).unsafeRun())
+        .isInstanceOf(CircuitOpenException.class);
+    assertThat(courier.asked()).isEqualTo(2); // the third call never reached the courier
+```
+
+The charge in the same service is guarded on the typed railway, where a refused card is an answer and not a fault. Five declines leave the circuit closed:
+
+```java
+    CircuitBreaker breaker = breakerOpeningAfter(2);
+    StubGateway refusing = StubGateway.declining("insufficient_funds");
+
+    for (int i = 0; i < 5; i++) {
+      charge(refusing, breaker, Duration.ofSeconds(5), ORDER).run().run();
+    }
+
+    assertThat(breaker.currentStatus()).isEqualTo(CircuitBreaker.Status.CLOSED);
+    assertThat(refusing.charges()).isEqualTo(5); // every call reached the gateway
+```
+
 
 ## The State Machine
 
@@ -14987,111 +15072,9 @@ stateDiagram-v2
 | **OPEN** | All calls rejected immediately with `CircuitOpenException`. | HALF_OPEN (after open duration expires) |
 | **HALF_OPEN** | A call runs as a probe while running and successful probes are fewer than `successThreshold`. Any other call is rejected with a `CircuitOpenException` whose `status()` is `HALF_OPEN`. | CLOSED (`successThreshold` probes succeed) or OPEN (a probe fails) |
 
-A call counts towards the state it was admitted in. One still running when the circuit opens, or when `reset()` closes it, finishes without moving it, though the metrics still count it. So a slow success from before an outage cannot close the circuit while it is half-open. A half-open rejection's `retryAfter()` is the call timeout, and an open one's is the time left before the circuit half-opens.
+## A Breaker on a Path {#path-native-circuit-breakers}
 
-A call counts each attempt once, at the guard nearest the dependency. A repository and the service that calls it may each guard one dependency with the same breaker, as in `io.withCircuitBreaker(b).withRetry(p).withCircuitBreaker(b)`. The inner guard, reached on the call's thread or a thread the call starts, checks the circuit, times the attempt and counts it. So once the circuit opens, the retry's next attempt is turned away, and the retry stops there unless its policy waits the rejection out. Nor can a fallback between the guards hide a failure: put the fallback outside the outer guard. The outer guard counts nothing, and while the circuit stays in the state it admitted the call in, its probe place goes to the first inner attempt. A guard reached after the call has finished is a call of its own. A thread an executor starts during the call belongs to the call while it runs.
-
-## Configuration
-
-<!-- verify -->
-```java
-CircuitBreakerConfig config = CircuitBreakerConfig.builder()
-    .failureThreshold(5)                      // 5 failures before opening
-    .successThreshold(3)                      // 3 probes must succeed to close
-    .openDuration(Duration.ofSeconds(30))     // Stay open for 30 seconds
-    .callTimeout(Duration.ofSeconds(5))       // Each call times out after 5s
-    .recordFailure(ex ->                      // Only count certain exceptions
-        !(ex instanceof BusinessValidationException))
-    .build();
-```
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `failureThreshold` | 5 | Consecutive failures before the circuit opens |
-| `successThreshold` | 1 | Successful probes in HALF_OPEN before closing; running and successful probes together never exceed it |
-| `openDuration` | 60s | How long the circuit stays open |
-| `callTimeout` | 10s | Timeout applied to each protected call: a slower call is interrupted, and fails once it has stopped |
-| `recordFailure` | all exceptions | Predicate determining which exceptions count |
-
-The `recordFailure` predicate is important: not every exception means the service is unhealthy. A `400 Bad Request` or a business validation error reflects a problem with the *request*, not the *service*. Only count failures that indicate the service itself is struggling. A cancelled call counts as neither a success nor a failure, whatever `recordFailure` says, and its `InterruptedException` passes through.
-
-A call slower than `callTimeout` counts once it has stopped. So a call that hangs where an interrupt cannot reach it would keep the circuit closed, or, running as a half-open probe, hold its place until it stops. With the default threshold of one, every other call is turned away meanwhile. A blocking socket read on a platform thread is such a call. Detach the call before protecting it, and the breaker counts it when the time runs out:
-
-<!-- verify -->
-```java
-VTask<String> counted = paymentBreaker.protect(
-    VTask.of(() -> paymentService.getStatus(orderId)).detachOnCancel());
-```
-
-[VTaskPath](../effect/path_vtask.md#timeouts) says when detaching is safe.
-
-## Creating a Circuit Breaker
-
-<!-- verify -->
-```java
-// With custom configuration
-CircuitBreaker configured = CircuitBreaker.create(config);
-
-// With sensible defaults
-CircuitBreaker defaults = CircuitBreaker.withDefaults();
-```
-
-## Protecting VTask Operations
-
-The `protect()` method is generic. A single circuit breaker instance can protect calls that return different types:
-
-<!-- verify -->
-```java
-CircuitBreaker paymentBreaker = CircuitBreaker.create(
-    CircuitBreakerConfig.builder()
-        .failureThreshold(3)
-        .openDuration(Duration.ofSeconds(30))
-        .build());
-
-// Protects a call returning String
-VTask<String> getStatus = paymentBreaker.protect(
-    VTask.of(() -> paymentService.getStatus(orderId)));
-
-// Same breaker protects a call returning BigDecimal
-VTask<BigDecimal> getBalance = paymentBreaker.protect(
-    VTask.of(() -> paymentService.getBalance(accountId)));
-
-// Both share state: failures from either call count towards the threshold
-```
-
-This is the correct design. A circuit breaker protects a *service endpoint*, not a specific return type.
-
-## Fallbacks
-
-When the breaker rejects a call, because it is open or half-open with every probe place taken, `protect()` throws `CircuitOpenException`. Use `protectWithFallback()` to provide a default value instead:
-
-<!-- verify -->
-```java
-VTask<String> withFallback = paymentBreaker.protectWithFallback(
-    VTask.of(() -> paymentService.getStatus(orderId)),
-    ex -> "status-unavailable");
-```
-
-The fallback runs only for `CircuitOpenException`. Any other failure passes through as thrown.
-
-Or compose with `recover()` for more control:
-
-<!-- verify -->
-```java
-VTask<String> resilient = paymentBreaker.protect(
-        VTask.of(() -> paymentService.getStatus(orderId)))
-    .recover(ex -> {
-        if (ex instanceof CircuitOpenException coe) {
-            log.warn("Payment service down, retry after {}", coe.retryAfter());
-            return cachedStatus(orderId);
-        }
-        return "unknown";
-    });
-```
-
-## Path-Native Circuit Breakers
-
-The lazy Path carriers chain breaker protection directly, with the same shareable breaker:
+The lazy Path carriers chain breaker protection directly, with one breaker shared by every call to the dependency:
 
 <!-- verify -->
 ```java
@@ -15128,6 +15111,41 @@ EitherPath<OrderError, Reservation> reserved = EitherPath.withCircuitBreaker(
 
 Without the `onOpen` argument, the rejection propagates as-is: a thrown `CircuitOpenException` on `EitherPath`, a defect on the `VTask` failure channel for `VResultPath`.
 
+## Configuration
+
+<!-- verify -->
+```java
+CircuitBreakerConfig config = CircuitBreakerConfig.builder()
+    .failureThreshold(5)                      // 5 failures before opening
+    .successThreshold(3)                      // 3 probes must succeed to close
+    .openDuration(Duration.ofSeconds(30))     // Stay open for 30 seconds
+    .callTimeout(Duration.ofSeconds(5))       // Each call times out after 5s
+    .recordFailure(ex ->                      // Only count certain exceptions
+        !(ex instanceof BusinessValidationException))
+    .build();
+```
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `failureThreshold` | 5 | Consecutive failures before the circuit opens |
+| `successThreshold` | 1 | Successful probes in HALF_OPEN before closing; running and successful probes together never exceed it |
+| `openDuration` | 60s | How long the circuit stays open |
+| `callTimeout` | 10s | Timeout applied to each protected call: a slower call is interrupted, and fails once it has stopped |
+| `recordFailure` | all exceptions | Predicate determining which exceptions count |
+
+The `recordFailure` predicate is important: not every exception means the service is unhealthy. A `400 Bad Request` or a business validation error reflects a problem with the *request*, not the *service*. Only count failures that indicate the service itself is struggling. A cancelled call counts as neither a success nor a failure, whatever `recordFailure` says, and its `InterruptedException` passes through.
+
+## Creating a Circuit Breaker
+
+<!-- verify -->
+```java
+// With custom configuration
+CircuitBreaker configured = CircuitBreaker.create(config);
+
+// With sensible defaults
+CircuitBreaker defaults = CircuitBreaker.withDefaults();
+```
+
 ## Metrics
 
 <!-- verify -->
@@ -15162,6 +15180,59 @@ breaker.tripOpen();
 CircuitBreaker.Status status = breaker.currentStatus();
 ```
 
+## On a `VTask`: `protect` {#protecting-vtask-operations}
+
+The `protect()` method is generic. A single circuit breaker instance can protect calls that return different types:
+
+<!-- verify -->
+```java
+CircuitBreaker paymentBreaker = CircuitBreaker.create(
+    CircuitBreakerConfig.builder()
+        .failureThreshold(3)
+        .openDuration(Duration.ofSeconds(30))
+        .build());
+
+// Protects a call returning String
+VTask<String> getStatus = paymentBreaker.protect(
+    VTask.of(() -> paymentService.getStatus(orderId)));
+
+// Same breaker protects a call returning BigDecimal
+VTask<BigDecimal> getBalance = paymentBreaker.protect(
+    VTask.of(() -> paymentService.getBalance(accountId)));
+
+// Both share state: failures from either call count towards the threshold
+```
+
+This is the correct design. A circuit breaker protects a *service endpoint*, not a specific return type.
+
+### Fallbacks
+
+When the breaker rejects a call, because it is open or half-open with every probe place taken, `protect()` throws `CircuitOpenException`. Use `protectWithFallback()` to provide a default value instead:
+
+<!-- verify -->
+```java
+VTask<String> withFallback = paymentBreaker.protectWithFallback(
+    VTask.of(() -> paymentService.getStatus(orderId)),
+    ex -> "status-unavailable");
+```
+
+The fallback runs only for `CircuitOpenException`. Any other failure passes through as thrown.
+
+Or compose with `recover()` for more control:
+
+<!-- verify -->
+```java
+VTask<String> resilient = paymentBreaker.protect(
+        VTask.of(() -> paymentService.getStatus(orderId)))
+    .recover(ex -> {
+        if (ex instanceof CircuitOpenException coe) {
+            log.warn("Payment service down, retry after {}", coe.retryAfter());
+            return cachedStatus(orderId);
+        }
+        return "unknown";
+    });
+```
+
 ## Combining with Retry
 
 A common pattern is to combine circuit breaker with retry. The order matters:
@@ -15174,7 +15245,7 @@ VTask<String> resilient = Retry.retryTask(
     RetryPolicy.exponentialBackoff(3, Duration.ofMillis(200)));
 ```
 
-The retry stops at the first attempt the open circuit turns away, and rethrows its `CircuitOpenException`, because the circuit breaker has already determined the service is unhealthy. Every retry does this, even one whose predicate selects the rejection, unless the policy also reads the rejection's wait; a predicate that leaves the rejection out stops there in any case. `RetryAfterHint::read` reads a server's `Retry-After` and the circuit's wait alike, so on a request path, a policy that waits for the server and should still stop at the circuit names what it retries with `retryOn`. A service may guard such a call again with the same breaker; the inner guard still counts each attempt, as [The State Machine](#the-state-machine) describes. [Combined Patterns](combined.md) introduces `ResilienceBuilder`, which applies this ordering for you without manual wiring.
+The retry stops at the first attempt the open circuit turns away, and rethrows its `CircuitOpenException`, because the circuit breaker has already determined the service is unhealthy. Every retry does this, even one whose predicate selects the rejection, unless the policy also reads the rejection's wait; a predicate that leaves the rejection out stops there in any case. `RetryAfterHint::read` reads a server's `Retry-After` and the circuit's wait alike, so on a request path, a policy that waits for the server and should still stop at the circuit names what it retries with `retryOn`. A service may guard such a call again with the same breaker; the inner guard still counts each attempt, as [Which calls count, and when](#which-calls-count) describes. [Combined Patterns](combined.md) introduces `ResilienceBuilder`, which applies this ordering for you without manual wiring.
 
 A caller that can afford to wait, such as a batch job, may retry the rejection instead. Give the policy `delayFrom(RetryAfterHint::read)`, and each retry waits for the circuit's time left rather than for its backoff, so it does not arrive early only to be turned away again. The policy must retry the rejection too, as a factory's policy does until `retryOn` or `retryIf` narrows it. Keep `maxDelay` at least as long as the breaker's open duration: a shorter cap cuts the wait, and the retry spends an attempt on the open circuit:
 
@@ -15187,6 +15258,26 @@ VTask<String> patient = Retry.retryTask(
         .delayFrom(RetryAfterHint::read)
         .withMaxDelay(Duration.ofMinutes(2)));
 ```
+
+## The fine print {#the-fine-print}
+
+### Which calls count, and when {#which-calls-count}
+
+A call counts towards the state it was admitted in. One still running when the circuit opens, or when `reset()` closes it, finishes without moving it, though the metrics still count it. So a slow success from before an outage cannot close the circuit while it is half-open. A half-open rejection's `retryAfter()` is the call timeout, and an open one's is the time left before the circuit half-opens.
+
+A call counts each attempt once, at the guard nearest the dependency. A repository and the service that calls it may each guard one dependency with the same breaker, as in `io.withCircuitBreaker(b).withRetry(p).withCircuitBreaker(b)`. The inner guard, reached on the call's thread or a thread the call starts, checks the circuit, times the attempt and counts it. So once the circuit opens, the retry's next attempt is turned away, and the retry stops there unless its policy waits the rejection out. Nor can a fallback between the guards hide a failure: put the fallback outside the outer guard. The outer guard counts nothing, and while the circuit stays in the state it admitted the call in, its probe place goes to the first inner attempt. A guard reached after the call has finished is a call of its own. A thread an executor starts during the call belongs to the call while it runs.
+
+### A call that will not stop {#a-call-that-will-not-stop}
+
+A call slower than `callTimeout` counts once it has stopped. So a call that hangs where an interrupt cannot reach it would keep the circuit closed, or, running as a half-open probe, hold its place until it stops. With the default threshold of one, every other call is turned away meanwhile. A blocking socket read on a platform thread is such a call. Detach the call before protecting it, and the breaker counts it when the time runs out:
+
+<!-- verify -->
+```java
+VTask<String> counted = paymentBreaker.protect(
+    VTask.of(() -> paymentService.getStatus(orderId)).detachOnCancel());
+```
+
+[VTaskPath](../effect/path_vtask.md#timeouts) says when detaching is safe.
 
 ~~~admonish info title="Key Takeaways"
 * **Three states**: CLOSED counts consecutive failures and opens at `failureThreshold`; OPEN rejects instantly for `openDuration`
@@ -15209,6 +15300,8 @@ VTask<String> patient = Retry.retryTask(
 
 <!-- Source: resilience/bulkhead.md -->
 
+<!-- description: Limit how many callers reach one Java dependency at a time with a bulkhead, so a slow service cannot take every thread, and turn the extra caller away as a typed error. -->
+
 # Bulkhead: Containing the Blast Radius
 
 ~~~admonish info title="What You'll Learn"
@@ -15227,6 +15320,50 @@ A ship's bulkhead divides the hull into compartments. If one compartment floods,
 Software systems face the same risk. If your application calls three external services and one becomes very slow, every thread that calls that service blocks indefinitely. Eventually those threads are exhausted and the other two services, both perfectly healthy, become unreachable because there are no threads left to call them. One slow service has sunk the ship.
 
 A `Bulkhead` prevents this by limiting how many concurrent callers can access a shared resource. If the limit is reached, additional callers either wait briefly or are turned away immediately.
+
+~~~admonish example title="See Example Code"
+**The order-service code on this page is [ResilienceBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/resilience/ResilienceBook.java) and its [ResilienceBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/resilience/ResilienceBookTest.java)** - the page includes them directly, so they are compiled and tested with the library.
+~~~
+
+## In use: one charge too many {#in-use}
+
+The payment gateway allows the order service a fixed number of charges at a time. A bulkhead holds the service to that number, and a charge that would exceed it waits for a permit. It is turned away, on the typed railway, once it has waited the bulkhead's `waitTimeout`, or at once if `maxWait` is set and that many callers are already waiting:
+
+```java
+  // At most as many charges at once as the bulkhead allows; one too many waits, then gets a Left
+  static VResultPath<OrderError, PaymentReceipt> chargeLimited(
+      PaymentGateway gateway, Bulkhead bulkhead, Order order) {
+    return Path.<GatewayDeclined, PaymentReceipt>vresultDefer(
+            () -> gateway.charge(order, total(order)))
+        .mapError(refused -> CheckoutError.paymentDeclined(order.id(), refused.code()))
+        .withBulkhead(bulkhead, full -> CheckoutError.paymentUnavailable(order.id()));
+  }
+
+```
+
+A test holds it with a bulkhead of one and a gateway that is slow to answer. While the first charge holds the only permit, the second gets `PaymentUnavailable`, and never reaches the gateway:
+
+```java
+    Bulkhead oneAtATime =
+        Bulkhead.create(
+            BulkheadConfig.builder().maxConcurrent(1).waitTimeout(Duration.ofMillis(50)).build());
+    CountDownLatch release = new CountDownLatch(1);
+    StubGateway slow = StubGateway.stalled(release); // holds each charge until released
+
+    CompletableFuture<Either<OrderError, PaymentReceipt>> first =
+        chargeLimited(slow, oneAtATime, ORDER).run().runAsync();
+    while (slow.charges() == 0 && !first.isDone()) {
+      Thread.onSpinWait(); // wait until the first charge holds the only permit
+    }
+
+    Either<OrderError, PaymentReceipt> second = chargeLimited(slow, oneAtATime, ORDER).run().run();
+
+    assertThatEither(second).hasLeft(CheckoutError.paymentUnavailable(PLACED));
+    assertThat(slow.charges()).isEqualTo(1); // the second charge never reached the gateway
+    release.countDown();
+    assertThatEither(first.get(10, TimeUnit.SECONDS)).isRight();
+```
+
 
 ## How It Works
 
@@ -15251,65 +15388,7 @@ A `Bulkhead` prevents this by limiting how many concurrent callers can access a 
     └─────────────────────────────────────────────┘
 ```
 
-## Creating a Bulkhead
-
-<!-- verify -->
-```java
-// Simple: just a concurrency limit
-Bulkhead dbBulkhead = Bulkhead.withMaxConcurrent(10);
-
-// Full configuration
-Bulkhead apiBulkhead = Bulkhead.create(BulkheadConfig.builder()
-    .maxConcurrent(5)                         // 5 concurrent callers
-    .maxWait(10)                              // Up to 10 callers can wait
-    .waitTimeout(Duration.ofSeconds(2))       // Wait up to 2 seconds for a permit
-    .fairness(true)                           // FIFO ordering for waiting callers
-    .build());
-```
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `maxConcurrent` | 10 | Maximum simultaneous executions |
-| `maxWait` | 0 | Maximum callers in the wait queue (0 = no limit) |
-| `waitTimeout` | 5s | How long to wait for a permit before giving up |
-| `fairness` | false | Whether to serve waiting callers in FIFO order |
-
-## Protecting VTask Operations
-
-<!-- verify -->
-```java
-Bulkhead dbBulkhead = Bulkhead.withMaxConcurrent(10);
-
-VTask<Result> protectedQuery = dbBulkhead.protect(
-    VTask.of(() -> database.query(sql)));
-
-// When the permit is acquired, the task runs normally.
-// When the bulkhead is full, BulkheadFullException is thrown.
-Result result = protectedQuery.run();
-```
-
-Like `CircuitBreaker.protect()`, the method is generic: one bulkhead can protect calls returning different types. The bulkhead passes on the task's failure unchanged, so `runSafe()` gives the task's own exception, such as an `IOException`.
-
-## Handling Rejection
-
-When the bulkhead cannot accept a caller, it throws `BulkheadFullException`:
-
-<!-- verify -->
-```java
-VTask<Result> resilient = dbBulkhead.protect(
-        VTask.of(() -> database.query(sql)))
-    .recover(ex -> {
-        if (ex instanceof BulkheadFullException) {
-            log.warn("Database connection pool exhausted");
-            return Result.fromCache(sql);
-        }
-        throw (ex instanceof RuntimeException re) ? re : new RuntimeException(ex);
-    });
-```
-
-A guarded fork of a guarded call can be turned away too, while it waits for the permit its own call holds. [One Call, One Permit](#one-call-one-permit) shows how to avoid that.
-
-## Path-Native Bulkheads
+## A Bulkhead on a Path {#path-native-bulkheads}
 
 The lazy Path carriers chain bulkhead protection directly:
 
@@ -15342,28 +15421,28 @@ EitherPath<OrderError, Reservation> reserved = EitherPath.withBulkhead(
 
 Without the `onFull` argument, `BulkheadFullException` propagates as-is.
 
-## One Call, One Permit {#one-call-one-permit}
-
-A repository and the service that calls it may each guard one dependency with the same bulkhead. The call then passes two guards, but takes one permit. A `ReentrantLock` works the same way: a thread that holds it can lock it again without waiting, and a thread it starts is not the holder. A bulkhead goes one step further, because its permit also follows the call onto the thread a timeout runs it on.
+## Creating a Bulkhead
 
 <!-- verify -->
 ```java
-IOPath<Result> query = Path.io(() -> database.query(sql))
-    .withBulkhead(dbBulkhead)               // the repository's guard
-    .withTimeout(Duration.ofSeconds(2))
-    .withBulkhead(dbBulkhead);              // the service's guard takes no second permit
+// Simple: just a concurrency limit
+Bulkhead dbBulkhead = Bulkhead.withMaxConcurrent(10);
+
+// Full configuration
+Bulkhead apiBulkhead = Bulkhead.create(BulkheadConfig.builder()
+    .maxConcurrent(5)                         // 5 concurrent callers
+    .maxWait(10)                              // Up to 10 callers can wait
+    .waitTimeout(Duration.ofSeconds(2))       // Wait up to 2 seconds for a permit
+    .fairness(true)                           // FIFO ordering for waiting callers
+    .build());
 ```
 
-Whether the inner guard needs a permit of its own depends on what lies between the two guards:
-
-| Between the guards | Inner guard's permit | Why |
-|---|---|---|
-| `map`, `withRetry` or `recover` | The call's | One thread runs the call |
-| `withTimeout`, or a circuit breaker's call timeout | The call's | The timed task runs on the call's own thread |
-| A fork, as `Par`, `Scope`, `parEvalMap` and `runAsync` start | Its own | It runs beside the call, so it counts against `maxConcurrent` |
-| `detachOnCancel` | Its own | A cancelled call stops waiting, and the detached task runs on beside it |
-
-A [circuit breaker](circuit_breaker.md#the-state-machine) counts a fork as part of the call. A bulkhead gives the fork a permit of its own, because the fork runs at the same time as the rest of the call. The call keeps its permit while it waits for a guarded fork. So once calls hold every permit, each of their forks waits for `waitTimeout` and fails with `BulkheadFullException`, however large `maxConcurrent` is. Guard the forks, not the call that starts them. The same goes for a guarded task under `detachOnCancel`.
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `maxConcurrent` | 10 | Maximum simultaneous executions |
+| `maxWait` | 0 | Maximum callers in the wait queue (0 = no limit) |
+| `waitTimeout` | 5s | How long to wait for a permit before giving up |
+| `fairness` | false | Whether to serve waiting callers in FIFO order |
 
 ## Bulkhead vs VStreamPar
 
@@ -15400,6 +15479,66 @@ int available = dbBulkhead.availablePermits();  // How many more callers can ent
 int active = dbBulkhead.activeCount();           // How many callers are currently executing
 ```
 
+## On a `VTask`: `protect` {#protecting-vtask-operations}
+
+<!-- verify -->
+```java
+Bulkhead dbBulkhead = Bulkhead.withMaxConcurrent(10);
+
+VTask<Result> protectedQuery = dbBulkhead.protect(
+    VTask.of(() -> database.query(sql)));
+
+// When the permit is acquired, the task runs normally.
+// When the bulkhead is full, BulkheadFullException is thrown.
+Result result = protectedQuery.run();
+```
+
+Like `CircuitBreaker.protect()`, the method is generic: one bulkhead can protect calls returning different types. The bulkhead passes on the task's failure unchanged, so `runSafe()` gives the task's own exception, such as an `IOException`.
+
+### Handling Rejection
+
+When the bulkhead cannot accept a caller, it throws `BulkheadFullException`:
+
+<!-- verify -->
+```java
+VTask<Result> resilient = dbBulkhead.protect(
+        VTask.of(() -> database.query(sql)))
+    .recover(ex -> {
+        if (ex instanceof BulkheadFullException) {
+            log.warn("Database connection pool exhausted");
+            return Result.fromCache(sql);
+        }
+        throw (ex instanceof RuntimeException re) ? re : new RuntimeException(ex);
+    });
+```
+
+A guarded fork of a guarded call can be turned away too, while it waits for the permit its own call holds. [One Call, One Permit](#one-call-one-permit) shows how to avoid that.
+
+## The fine print {#the-fine-print}
+
+### One Call, One Permit {#one-call-one-permit}
+
+A repository and the service that calls it may each guard one dependency with the same bulkhead. The call then passes two guards, but takes one permit. A `ReentrantLock` works the same way: a thread that holds it can lock it again without waiting, and a thread it starts is not the holder. A bulkhead goes one step further, because its permit also follows the call onto the thread a timeout runs it on.
+
+<!-- verify -->
+```java
+IOPath<Result> query = Path.io(() -> database.query(sql))
+    .withBulkhead(dbBulkhead)               // the repository's guard
+    .withTimeout(Duration.ofSeconds(2))
+    .withBulkhead(dbBulkhead);              // the service's guard takes no second permit
+```
+
+Whether the inner guard needs a permit of its own depends on what lies between the two guards:
+
+| Between the guards | Inner guard's permit | Why |
+|---|---|---|
+| `map`, `withRetry` or `recover` | The call's | One thread runs the call |
+| `withTimeout`, or a circuit breaker's call timeout | The call's | The timed task runs on the call's own thread |
+| A fork, as `Par`, `Scope`, `parEvalMap` and `runAsync` start | Its own | It runs beside the call, so it counts against `maxConcurrent` |
+| `detachOnCancel` | Its own | A cancelled call stops waiting, and the detached task runs on beside it |
+
+A [circuit breaker](circuit_breaker.md#which-calls-count) counts a fork as part of the call. A bulkhead gives the fork a permit of its own, because the fork runs at the same time as the rest of the call. The call keeps its permit while it waits for a guarded fork. So once calls hold every permit, each of their forks waits for `waitTimeout` and fails with `BulkheadFullException`, however large `maxConcurrent` is. Guard the forks, not the call that starts them. The same goes for a guarded task under `detachOnCancel`.
+
 ~~~admonish info title="Key Takeaways"
 * **A bulkhead protects everyone else**: capping concurrent access to one slow dependency keeps the shared capacity available to healthy ones; waiting for a permit is itself bounded by `waitTimeout`, and `maxWait` bounds the queue
 * **One instance per resource**: like a breaker, a bulkhead is shared application-wide; `protect()` is generic across return types
@@ -15420,6 +15559,8 @@ int active = dbBulkhead.activeCount();           // How many callers are current
 
 <!-- Source: resilience/saga.md -->
 
+<!-- description: Undo the completed steps of a multi-step Java operation with a saga: each step is declared with its compensation, and a failure runs the compensations newest first. -->
+
 # Saga: Undoing What Cannot Be Undone
 
 ~~~admonish info title="What You'll Learn"
@@ -15436,18 +15577,45 @@ Some operations span multiple services. An e-commerce order might charge a payme
 
 This is the saga pattern: each forward step registers a corresponding *compensation* action. On failure, compensations execute in reverse order to restore the system to a consistent state.
 
-## Saga vs Resource
+~~~admonish example title="See Example Code"
+**The order-service code on this page is [ResilienceBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/resilience/ResilienceBook.java) and its [ResilienceBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/resilience/ResilienceBookTest.java)** - the page includes them directly, so they are compiled and tested with the library.
+~~~
 
-Both manage cleanup, but for different purposes:
+## In use: a charge to give back {#in-use}
 
-| | Saga | Resource |
-|---|------|----------|
-| **Cleanup** | Business logic (refund, release, cancel) | Infrastructure (close file, release connection) |
-| **Order** | Reverse order of completion | LIFO stack |
-| **Depends on** | What the forward step produced | Fixed cleanup action |
-| **Scope** | Distributed transactions | Single resource lifecycle |
+The order service charges the card, then stores the order as paid. If the store fails, the customer has paid for an order the service does not hold, and no rollback reaches the payment gateway. The step that can undo the charge is a refund, so the charge is declared together with it:
 
-Use `Resource` for files, connections, and locks. Use `Saga` for multi-step business workflows where each step's undo depends on what that step accomplished.
+```java
+  // Charge, then store the order as paid. If the store fails, the charge is refunded.
+  // The store is the last step, so nothing after it can fail and it needs no undo
+  static Saga<Order> payAndStore(
+      PaymentGateway gateway, Refunds refunds, JpaOrders orders, Order order) {
+    return SagaBuilder.start()
+        .step("charge", VTask.of(() -> chargeOrThrow(gateway, order)), refunds::refund)
+        .stepNoCompensation("store", receipt -> VTask.of(() -> orders.save(paid(order))))
+        .build();
+  }
+
+```
+
+A test holds it with a store that cannot be written to. The saga reports which step failed, and the one charge is refunded:
+
+```java
+    StubGateway gateway = StubGateway.accepting();
+    Refunds refunds = new Refunds();
+    JpaOrders failingStore = new FailingStore();
+
+    Either<SagaError, Order> result =
+        payAndStore(gateway, refunds, failingStore, ORDER).runSafe().run();
+
+    assertThat(result.isLeft()).isTrue();
+    assertThat(result.getLeft().failedStep()).isEqualTo("store");
+    assertThat(result.getLeft().allCompensationsSucceeded()).isTrue();
+    assertThat(gateway.charges()).isEqualTo(1);
+    assertThat(refunds.refunded()).hasSize(1); // the one charge, given back
+```
+
+A charge that times out is a different problem: nobody knows whether it happened, so there is nothing yet to refund. The "A Timeout Is Not a Rollback" box under [Choosing Per Step, Not Per Workflow](combined.md#choosing-per-step-not-per-workflow) covers that case.
 
 ## The Flow
 
@@ -15472,6 +15640,19 @@ Key points:
 - Stock was reserved successfully, so its compensation releases the reservation
 - Payment was charged successfully, so its compensation issues a refund
 - Compensations run in **reverse** order: stock first, then payment
+
+## Saga vs Resource
+
+Both manage cleanup, but for different purposes:
+
+| | Saga | Resource |
+|---|------|----------|
+| **Cleanup** | Business logic (refund, release, cancel) | Infrastructure (close file, release connection) |
+| **Order** | Reverse order of completion | LIFO stack |
+| **Depends on** | What the forward step produced | Fixed cleanup action |
+| **Scope** | Distributed transactions | Single resource lifecycle |
+
+Use `Resource` for files, connections, and locks. Use `Saga` for multi-step business workflows where each step's undo depends on what that step accomplished.
 
 ## Creating a Saga
 
@@ -15651,6 +15832,19 @@ if (error.allCompensationsSucceeded()) {
 }
 ```
 
+## Saga Factory Methods
+
+| Method | Description |
+|--------|-------------|
+| `Saga.of(action, consumer)` | Single step with synchronous compensation |
+| `Saga.of(action, function)` | Single step with async compensation (VTask) |
+| `Saga.noCompensation(action)` | Single step with no compensation |
+| `saga.andThen(fn)` | Chain another saga step |
+| `saga.map(fn)` | Transform the final result |
+| `saga.flatMap(fn)` | Chain with another saga |
+
+## The fine print {#the-fine-print}
+
 ~~~admonish warning title="Compensation Is Best-Effort"
 All compensations are attempted even if some fail. The saga does not stop compensating
 on the first compensation failure. This maximises the chance of restoring consistency,
@@ -15662,17 +15856,6 @@ Each compensation runs with the thread's interrupt status cleared, and the
 status is restored afterwards. So when a step fails with the thread left
 interrupted by a cancellation, such as a `Scope` timeout, a refund that makes a
 blocking call is not cut short.
-
-## Saga Factory Methods
-
-| Method | Description |
-|--------|-------------|
-| `Saga.of(action, consumer)` | Single step with synchronous compensation |
-| `Saga.of(action, function)` | Single step with async compensation (VTask) |
-| `Saga.noCompensation(action)` | Single step with no compensation |
-| `saga.andThen(fn)` | Chain another saga step |
-| `saga.map(fn)` | Transform the final result |
-| `saga.flatMap(fn)` | Chain with another saga |
 
 ~~~admonish info title="Key Takeaways"
 * **Each completed step registers an undo**: compensations run in reverse order over the steps that finished. A `stepNoCompensation` step's undo does nothing, and `SagaError` lists it as succeeded. The failed step, and anything its action did before failing, have nothing to undo
@@ -15693,6 +15876,8 @@ blocking call is not cut short.
 
 <!-- Source: resilience/combined.md -->
 
+<!-- description: Layer a circuit breaker, a retry, a bulkhead and a timeout round one Java call in the right order, and choose per step which of them a call should get. -->
+
 # Combined Patterns: Layered Defences
 
 ~~~admonish info title="What You'll Learn"
@@ -15707,6 +15892,50 @@ blocking call is not cut short.
 ---
 
 Each resilience pattern addresses a different failure mode. Retry handles transient failures. Circuit breaker handles persistent failures. Bulkhead handles resource exhaustion. In production, services face all three simultaneously. The question is how to layer them.
+
+~~~admonish example title="See Example Code"
+**The order-service code on this page is [ResilienceBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/resilience/ResilienceBook.java) and its [ResilienceBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/resilience/ResilienceBookTest.java)** - the page includes them directly, so they are compiled and tested with the library.
+~~~
+
+## In use: two calls, two policies {#in-use}
+
+The order service makes two calls that can fail, and they do not get the same guards.
+
+Asking the courier for a quote is safe to repeat, so it takes all four layers. They are chained innermost first, which is the order this page is about:
+
+```java
+  // All four on the quote, innermost first: breaker, retry, bulkhead, timeout
+  static VTaskPath<BigDecimal> quoteLayered(
+      Courier courier, CircuitBreaker breaker, Bulkhead bulkhead, Order order) {
+    return Path.vtask(() -> courier.quote(order))
+        .withCircuitBreaker(breaker) // each attempt is counted
+        .withRetry(RetryPolicy.fixed(3, Duration.ofMillis(20)).retryOn(IOException.class))
+        .withBulkhead(bulkhead) // one permit for the whole retry
+        .withTimeout(Duration.ofSeconds(2)); // bounds it all, waits included
+  }
+
+```
+
+A test holds the first of those comments: a courier that fails twice is asked three times, and the breaker counts two failures, one for each failed attempt.
+
+Charging the card is not safe to repeat, since a charge that threw may still have taken the money. It gets no retry. A breaker is safe on it, since a breaker never repeats a call, and so is a time limit. Both land as the service's typed error:
+
+```java
+  // The charge is not safe to repeat, so it gets a breaker and a time limit, and no retry
+  static VResultPath<OrderError, PaymentReceipt> charge(
+      PaymentGateway gateway, CircuitBreaker breaker, Duration limit, Order order) {
+    return Path.<GatewayDeclined, PaymentReceipt>vresultDefer(
+            () -> gateway.charge(order, total(order)))
+        .mapError(refused -> CheckoutError.paymentDeclined(order.id(), refused.code()))
+        .withCircuitBreaker(breaker, rejected -> CheckoutError.paymentUnavailable(order.id()))
+        .withTimeout(limit, () -> CheckoutError.paymentUnavailable(order.id()));
+  }
+
+```
+
+The two endings of the charge are not the same, though they share an error here. An open circuit means the gateway was never asked. A timeout means nobody knows whether the card was charged, which the "A Timeout Is Not a Rollback" box under [Choosing Per Step, Not Per Workflow](#choosing-per-step-not-per-workflow) takes up. A slow charge is ended by whichever is shorter, the time limit or the breaker's own `callTimeout`, and the customer gets the same typed error either way. The breaker does not see them alike. If the time limit ends the call, the breaker counts it neither for nor against the circuit, as for any [cancelled call](circuit_breaker.md#configuration). If `callTimeout` ends it, the breaker counts a failure, unless its `recordFailure` leaves timeouts out.
+
+[The Correct Order](#the-correct-order) explains the first chain, and [Choosing Per Step, Not Per Workflow](#choosing-per-step-not-per-workflow) the difference between the two.
 
 ## The Ordering Problem
 
@@ -15745,7 +15974,7 @@ The order in which patterns wrap the underlying call determines their behaviour.
     └──────────────────┘
 ```
 
-Guarding the call with one breaker on both sides of the retry, as a repository and the service that calls it may, counts as the inner guard alone does: each attempt once. [The State Machine](circuit_breaker.md#the-state-machine) has the rule.
+Guarding the call with one breaker on both sides of the retry, as a repository and the service that calls it may, counts as the inner guard alone does: each attempt once. [Which calls count, and when](circuit_breaker.md#which-calls-count) has the rule.
 
 ## The Correct Order {#the-correct-order}
 
@@ -15785,61 +16014,6 @@ This ordering ensures:
 - **Retry** re-attempts the inner operation, each attempt independently
 - The **circuit breaker** evaluates each attempt, and the first `CircuitOpenException` stops the retry. Every retry declines it, the builder's, a fluent `withRetry`'s and one you build with `Retry` alike, and the caller gets it at once, not a `RetryExhaustedException` after more waits.
 - **A policy that reads the rejection's wait retries it instead**, when its predicate selects the rejection. Give it `.delayFrom(RetryAfterHint::read)`, and each retry waits as long as the rejection says, capped at `maxDelay`; a `retryOn` that names other failures stops at the circuit all the same, as [Circuit Breaker](circuit_breaker.md#combining-with-retry) shows
-
-## Using ResilienceBuilder
-
-<!-- verify -->
-```java
-CircuitBreaker serviceBreaker = CircuitBreaker.create(
-    CircuitBreakerConfig.builder()
-        .failureThreshold(5)
-        .openDuration(Duration.ofSeconds(30))
-        .build());
-
-Bulkhead serviceBulkhead = Bulkhead.withMaxConcurrent(10);
-
-RetryPolicy retryPolicy = RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(200))
-    .retryOn(IOException.class)
-    .onRetry(e -> log.warn("Retry #{}: {}", e.attemptNumber(),
-        e.lastException().getMessage()));
-
-VTask<Response> resilientCall = Resilience.<Response>builder(
-        VTask.of(() -> httpClient.get(url)))
-    .withCircuitBreaker(serviceBreaker)
-    .withRetry(retryPolicy)
-    .withBulkhead(serviceBulkhead)
-    .withTimeout(Duration.ofSeconds(30))
-    .withFallback(ex -> Response.fallback())
-    .build();
-
-Response response = resilientCall.run();
-```
-
-The builder methods can be called in any order; patterns are always applied in the correct sequence. The fallback runs for any failure but an [interrupt](../monads/vtask_monad.md#an-interrupt-is-a-stop), which passes through. Without `withTimeout`, a bulkhead wait, or a retry that an interrupt stops between attempts, throws its own exception with the interrupt status set, and the fallback runs for that.
-
-~~~admonish tip title="Why this matters"
-A misordered chain is silent: hand-wired resilience with the breaker accidentally outside the retry compiles, runs, and even works in tests, then misreports service health in production, where one logical failure counts once instead of once per attempt. `ResilienceBuilder` makes that accident unrepresentable: whatever order you call its methods in, the layers land with the timeout outermost and the breaker innermost. The principle is the same as the mapper's [truthful tiers](../mapping/tiers.md): make the accidental composition unrepresentable, and name the deliberate one.
-~~~
-
-## Convenience Methods
-
-For simpler combinations, the `Resilience` utility class provides direct methods:
-
-<!-- verify -->
-```java
-// Circuit breaker + retry
-VTask<String> protected1 = Resilience.withCircuitBreakerAndRetry(
-    VTask.of(() -> service.call()),
-    serviceBreaker,
-    retryPolicy);
-
-// All three core patterns
-VTask<String> protected2 = Resilience.protect(
-    VTask.of(() -> service.call()),
-    serviceBreaker,
-    retryPolicy,
-    serviceBulkhead);
-```
 
 ## Path-Native Resilience: Per-Step Protection
 
@@ -15936,6 +16110,61 @@ Chaining the breaker straight after the retry, as in `.withRetry(retryOn, policy
 
 Choose it only when the whole retry loop, waits included, fits within the breaker's `callTimeout`, and say why in a comment beside the chain.
 
+## Using ResilienceBuilder
+
+<!-- verify -->
+```java
+CircuitBreaker serviceBreaker = CircuitBreaker.create(
+    CircuitBreakerConfig.builder()
+        .failureThreshold(5)
+        .openDuration(Duration.ofSeconds(30))
+        .build());
+
+Bulkhead serviceBulkhead = Bulkhead.withMaxConcurrent(10);
+
+RetryPolicy retryPolicy = RetryPolicy.exponentialBackoffWithJitter(3, Duration.ofMillis(200))
+    .retryOn(IOException.class)
+    .onRetry(e -> log.warn("Retry #{}: {}", e.attemptNumber(),
+        e.lastException().getMessage()));
+
+VTask<Response> resilientCall = Resilience.<Response>builder(
+        VTask.of(() -> httpClient.get(url)))
+    .withCircuitBreaker(serviceBreaker)
+    .withRetry(retryPolicy)
+    .withBulkhead(serviceBulkhead)
+    .withTimeout(Duration.ofSeconds(30))
+    .withFallback(ex -> Response.fallback())
+    .build();
+
+Response response = resilientCall.run();
+```
+
+The builder methods can be called in any order; patterns are always applied in the correct sequence. The fallback runs for any failure but an [interrupt](../monads/vtask_monad.md#an-interrupt-is-a-stop), which passes through. Without `withTimeout`, a bulkhead wait, or a retry that an interrupt stops between attempts, throws its own exception with the interrupt status set, and the fallback runs for that.
+
+~~~admonish tip title="Why this matters"
+A misordered chain is silent: hand-wired resilience with the breaker accidentally outside the retry compiles, runs, and even works in tests, then misreports service health in production, where one logical failure counts once instead of once per attempt. `ResilienceBuilder` makes that accident unrepresentable: whatever order you call its methods in, the layers land with the timeout outermost and the breaker innermost. The principle is the same as the mapper's [truthful tiers](../mapping/tiers.md): make the accidental composition unrepresentable, and name the deliberate one.
+~~~
+
+## Convenience Methods
+
+For simpler combinations, the `Resilience` utility class provides direct methods:
+
+<!-- verify -->
+```java
+// Circuit breaker + retry
+VTask<String> protected1 = Resilience.withCircuitBreakerAndRetry(
+    VTask.of(() -> service.call()),
+    serviceBreaker,
+    retryPolicy);
+
+// All three core patterns
+VTask<String> protected2 = Resilience.protect(
+    VTask.of(() -> service.call()),
+    serviceBreaker,
+    retryPolicy,
+    serviceBulkhead);
+```
+
 ## Stream Integration
 
 Resilience patterns compose with `VStream` through per-element VTask composition:
@@ -15985,6 +16214,10 @@ Not every service needs every pattern. The [chapter introduction's decision flow
 | Multi-step distributed operations | Saga | Automatic compensation for partial failures |
 
 ## Complete Example
+
+The order service's two guarded calls are in the [In use](#in-use) section, and its [saga](saga.md#in-use) refunds a charge whose order could not be stored. One case remains: a payment that *is* retried.
+
+### When a retry is safe: an idempotency key {#when-a-retry-is-safe}
 
 A payment is retried here only because the gateway takes an idempotency key: it charges a key once, and answers a repeated key with the first charge's result. Make the key once per charge, before the first attempt, so that every retry repeats it; a key made inside the task would be new on each attempt and protect nothing. Without such a key, leave `withRetry` out, as [Choosing Per Step](#choosing-per-step-not-per-workflow) says. The fallback tells two endings apart. A call turned away before any attempt started charged nothing, and can be tried later. Once an attempt has started, any failure, even an open circuit on a later attempt, leaves the charge unknown until the provider answers for the key.
 
@@ -16037,7 +16270,7 @@ PaymentResult result = chargePayment.run();
 * **Fluent order is nesting order**: on a Path, chain `withCircuitBreaker`, `withRetry`, `withBulkhead`, then `withTimeout`
 * **Order is meaning**: the timeout, outermost of the protection layers, bounds everything including waits (a `withFallback` recovery runs after it, outside the budget); the breaker innermost sees every attempt individually; retry inside a breaker misreports health
 * **The builder makes the right order the only order**: call `with*` in any sequence and `ResilienceBuilder` layers them correctly
-* **Grant resilience per step, not per workflow**: idempotent steps earn retry and a breaker; non-idempotent steps get only a typed time budget and no automatic retry
+* **Grant resilience per step, not per workflow**: idempotent steps earn retry and a breaker; non-idempotent steps get a typed time budget, a breaker if you want one, and no automatic retry
 * **A typed timeout is not a rollback**: the interrupted charge may already have reached the provider, so a payment timeout means *unknown*, and the answer is reconciliation or a [Saga](saga.md), never a blind retry
 ~~~
 
