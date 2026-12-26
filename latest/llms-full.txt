@@ -3424,7 +3424,7 @@ IOPath<String> result =
 String value = result.unsafeRun();  // "hello world"
 ```
 
-To run `IOPath`s at once, use [`parZipWith`](advanced_topics.md#parzipwith-binary-parallelism) or `PathOps.parZip3`.
+To run `IOPath`s at once, use [`parZipWith`](composition.md#expressing-parallelism-with-parzipwith) or `PathOps.parZip3`.
 
 IdPath uses `Id.of()` to wrap pure values; there is no effect to parallelise, but `par()` still expresses structural independence:
 
@@ -6474,8 +6474,9 @@ With the [Spring Boot starter](../spring/spring_boot_integration.md), a controll
 | `Path.ioPure`, `Path.io`, `Path.ioCallable`, `Path.ioRunnable`, `Path.ioPath` | describe a value, a computation, one that throws a checked exception, one with nothing to return, or wrap an `IO` | [Creation](#creation) |
 | `map`, `via`, `zipWith`, `then` | add a step to the description | [Core Operations](#core-operations-all-deferred) |
 | `unsafeRun`, `runSafe`, `toTryPath` | run it | [Execution](#execution-buying-the-ticket) |
-| `handleError`, `handleErrorWith`, `guarantee` | recover, or clean up | [Error Handling](#error-handling) |
-| `IOPath.bracket`, `IOPath.withResource` | open, use and release | [Resource Management](#resource-management) |
+| `handleError`, `handleErrorWith` | recover | [Error Handling](#error-handling) |
+| `IOPath.bracket`, `bracketIO`, `IOPath.withResource`, `withResourceIO` | open, use and release | [Resource Management](#resource-management) |
+| `guarantee`, `guaranteeIO` | run a cleanup, however the path ends | [guarantee](#guarantee) |
 | `parZipWith`, `race` | run two at once | [Parallel Execution](#parallel-execution) |
 | `withCircuitBreaker`, `withRetry`, `withBulkhead`, `withTimeout` | guard a call to another service | [Resilience](#resilience) |
 
@@ -6558,9 +6559,9 @@ not scattered throughout your business logic.
 
 `handleError` gives a value for every failure, so a `handleErrorWith` after it sees only a failure of the recovery function itself. `guarantee` combines with either, and its cleanup still runs when chained after one.
 
-## Resource Management
+## Resource Management {#resource-management}
 
-### bracket
+### bracket {#bracket}
 
 `bracket` takes three functions: one opens the resource, one uses it, and one releases it. The release runs whether the use returned or threw. [The first example](#in-use) is a `bracket`, and a test holds that its writer is closed when the write throws:
 
@@ -6581,10 +6582,21 @@ acquire and put any work that can fail after the open in the use function.
 Use `Path.ioCallable` for a checked call there. A custom release in `bracket`
 or `bracketIO` takes a `Consumer`. To release a resource with a checked
 `IOException`, for example, wrap it in an `UncheckedIOException`.
-[The bracket Pattern](advanced_topics.md#the-bracket-pattern) explains which
-exception is reported when release fails.
+[When the release throws](#when-the-release-throws) says which exception is
+reported.
 
-### withResource
+Here is `bracketIO`, reading a file's lines:
+
+<!-- verify -->
+```java
+IOPath<List<String>> processFile = IOPath.bracketIO(
+    () -> openReader(path),
+    reader -> Path.io(() -> reader.lines().toList()),
+    reader -> closeQuietly(reader)
+);
+```
+
+### withResource {#withresource}
 
 For an `AutoCloseable`, `withResource` closes it for you:
 
@@ -6593,6 +6605,96 @@ For an `AutoCloseable`, `withResource` closes it for you:
     IOPath<String> firstWord =
         IOPath.withResource(() -> new Scanner(summary), scanner -> scanner.next());
 ```
+
+`withResource` closes the resource after use, and reports an exception from
+`close()` as `bracket` reports [a failing release](#when-the-release-throws). So a
+writer whose final flush fails does not report success. After a successful
+use, `withResource` wraps a checked exception from `close()`. An `IOException`
+becomes an `UncheckedIOException`. Any other checked exception is the cause of
+a `RuntimeException`. `getCause()` returns the original. An `InterruptedException`
+from `close()` also sets the thread's interrupt status, whether the use failed
+or succeeded.
+
+```java
+    AutoCloseable writer =
+        () -> {
+          throw new IOException("final flush failed");
+        };
+
+    Try<String> saved = IOPath.withResource(() -> writer, _ -> "saved").runSafe();
+    // Failure(java.io.UncheckedIOException: java.io.IOException: final flush failed)
+```
+
+After a failed use, `withResource` suppresses the exception from `close()` onto
+the use's exception, as `close()` threw it. An acquire that returns null fails
+the path with a `NullPointerException` before the use runs.
+
+And `withResourceIO`, parsing a stream:
+
+<!-- verify -->
+```java
+IOPath<Config> config = IOPath.withResourceIO(
+    () -> openStream("config.json"),
+    stream -> Path.io(() -> parseConfig(stream))
+);
+```
+
+### guarantee {#guarantee}
+
+Sometimes there is no resource to open and release: something must run after
+a computation completes, however it ends.
+
+<!-- verify -->
+```java
+IOPath<String> fetched = Path.io(() -> fetchData())
+    .guarantee(() -> log("Fetch completed"));
+```
+
+`guarantee` runs the finaliser whether the fetch succeeds or fails, and
+reports a finaliser that throws as `bracket` reports
+[a failing release](#when-the-release-throws). `VTaskPath.guarantee` reports a
+failing finaliser the same way. When the cleanup is itself an `IOPath`, use
+`guaranteeIO`:
+
+<!-- verify -->
+```java
+IOPath<Data> withCleanup = Path.io(() -> loadData())
+    .guaranteeIO(Path.ioRunnable(() -> releaseResources()));
+```
+
+### Nested resources {#nested-resources}
+
+Nest `withResourceIO` calls when each resource needs the previous one, as raw JDBC does.
+
+<!-- verify -->
+```java
+IOPath<List<Row>> nested = IOPath.withResourceIO(
+    () -> acquireConnection(),
+    connection -> IOPath.withResourceIO(
+        () -> connection.prepareStatement(sql),
+        statement -> IOPath.withResourceIO(
+            statement::executeQuery,
+            resultSet -> Path.ioCallable(() -> processResults(resultSet))
+        )
+    )
+);
+```
+
+Resources are released in reverse order: result set, then statement, then
+connection. If any step fails, all acquired resources are still released.
+
+### Which to use {#which-resource-method}
+
+Each of the six fits one shape of cleanup:
+
+| Pattern | Use Case |
+|---------|----------|
+| `bracket` | Acquire/use/release with custom cleanup |
+| `bracketIO` | Same, but use returns IOPath |
+| `withResource` | AutoCloseable resources |
+| `withResourceIO` | AutoCloseable with IOPath use |
+| `guarantee` | Ensure cleanup runs after computation |
+| `guaranteeIO` | Effectful cleanup |
 
 ## Parallel Execution
 
@@ -6614,6 +6716,21 @@ IOPath<String> resilient = Path.io(() -> callFlakyService())
 
 [Resilience Patterns](../resilience/ch_intro.md) teaches each of the four, and says which Paths have them.
 
+### Retry inside a resource {#retry-inside-a-resource}
+
+A retry placed inside the use repeats the work, not the open:
+
+<!-- verify -->
+```java
+IOPath<Result> resilientWithResource = IOPath.withResourceIO(
+    () -> acquireConnection(),
+    conn -> Path.io(() -> conn.execute(query))
+        .withRetry(RetryPolicy.fixed(3, Duration.ofMillis(50)))
+);
+```
+
+The connection is acquired once; the query is retried within that connection.
+
 ## The fine print {#the-fine-print}
 
 ### Values and exceptions {#values-and-exceptions}
@@ -6632,7 +6749,42 @@ A test holds the null rule:
     assertThat(mapped.runSafe().isFailure()).isTrue(); // built without complaint, fails when run
 ```
 
-- **A release that throws is reported as try-with-resources reports it.** When the use has failed too, `bracket` throws the use's exception, with the release's suppressed onto it. After a successful use, the release's exception fails the path on its own.
+### When the release throws {#when-the-release-throws}
+
+`bracket` reports a release that throws as try-with-resources does. When the use
+has failed, `bracket` still throws the use's exception, with the release's
+suppressed onto it, so the log keeps the reason the program failed. After a
+successful use, the release's exception fails the path on its own. `bracketIO`,
+`withResource`, `withResourceIO`, `guarantee` and `guaranteeIO` follow the same
+rule.
+
+```java
+    IOPath<String> report =
+        IOPath.bracket(
+            () -> "connection",
+            _ -> {
+              throw new IllegalStateException("query failed");
+            },
+            _ -> {
+              throw new IllegalArgumentException("close failed");
+            });
+
+    Try<String> outcome = report.runSafe();
+    // Failure(java.lang.IllegalStateException: query failed)
+    List<Throwable> suppressed =
+        outcome.fold(failure -> List.of(failure.getSuppressed()), _ -> List.of());
+    // [java.lang.IllegalArgumentException: close failed]
+```
+
+These methods run the cleanup with the thread's interrupt status cleared,
+whether the use failed or succeeded, so a blocking close is not cut short. They
+restore the status afterwards. That includes a use that caught a cancellation,
+set the status again as Java asks, and returned.
+
+An exception created once and thrown by every run, such as one held in a
+field, is the same instance on every run. So it gathers the cleanup failure of every run,
+as it would under try-with-resources. Create the exception inside the use to
+keep runs apart.
 
 ### Guards, timeouts and interrupts {#guards-timeouts-and-interrupts}
 
@@ -7067,7 +7219,7 @@ With the [Spring Boot starter](../spring/spring_boot_integration.md), a controll
 
 ---
 
-## The Idea
+## The Idea {#the-idea}
 
 Free monads let you:
 1. **Describe** operations as data structures
@@ -7079,7 +7231,7 @@ reasoning about programs as data.
 
 ---
 
-## Defining a DSL
+## Defining a DSL {#defining-a-dsl}
 
 First, define your operations as a sum type (algebra):
 
@@ -7121,7 +7273,7 @@ instruction set, at the cost of an extra wrapper.
 
 ---
 
-## Creating Programs
+## Creating Programs {#creating-programs}
 
 Lift operations into `FreePath`:
 
@@ -7164,7 +7316,7 @@ FreePath<ConsoleOp.Witness, Integer> chained = pure.via(n ->
 
 ---
 
-## Interpreters
+## Interpreters {#interpreters}
 
 An interpreter is a natural transformation from your algebra to a target monad:
 
@@ -7233,7 +7385,17 @@ String answered = IOKindHelper.IO_OP.narrow(underTest.runKind()).unsafeRunSync()
 ```
 ~~~
 
-## When another Path fits better {#when-to-use}
+## When to use it, and when another Path fits better {#when-to-use}
+
+A Free structure earns its interpreter when one program must run more than one way:
+
+| Scenario | Recommendation |
+|----------|----------------|
+| Testing with mock interpreters | FreePath or FreeApPath |
+| Multiple interpretation strategies | FreePath or FreeApPath |
+| Sequential operations with dependencies | FreePath |
+| Independent steps, to list or batch before running | FreeApPath |
+| Static analysis or optimisation | FreeApPath |
 
 - When the work runs one way only: [IOPath](path_io.md) or [VTaskPath](path_vtask.md), which have no interpreter to write.
 - When the steps do not depend on each other and could be inspected or batched: [FreeApPath](path_freeap.md).
@@ -7285,7 +7447,7 @@ This page builds a small configuration language, since it shows the machinery wi
 
 ---
 
-## The Key Difference
+## The Key Difference {#the-key-difference}
 
 `FreePath` (monadic): Each operation can depend on previous results.
 `FreeApPath` (applicative): Operations are independent; results combine at the end.
@@ -7304,6 +7466,18 @@ FreeApPath<ConfigOp.Witness, DbConfig> applicative =
         DbConfig::new);  // Parallel-safe!
 ```
 
+### FreePath vs FreeApPath {#freepath-vs-freeappath}
+
+The two side by side:
+
+| Feature | FreePath | FreeApPath |
+|---------|----------|------------|
+| Sequencing (`via`) | Yes | No |
+| Combining (`zipWith`) | Yes | Yes |
+| Static analysis | No (depends on runtime values) | Yes (structure fixed) |
+| Parallel-friendly | No | Yes |
+| Use case | Sequential DSLs | Validation, queries, parallel DSLs |
+
 ---
 
 ## Creation
@@ -7321,7 +7495,7 @@ FreeApPath<ConfigOp.Witness, String> dbUrl =
 
 ---
 
-## Core Operations
+## Core Operations {#core-operations}
 
 <!-- verify -->
 ```java
@@ -8173,6 +8347,7 @@ the mistakes a chain invites.
 | Make three or four at the same time | `PathOps.parZip3`, `parZip4` | [N-ary](#n-ary-parallel-composition) |
 | Make a list of calls at the same time | `PathOps.parSequenceIO` | [List Parallelism](#list-parallelism-with-parsequenceio) |
 | Take the first answer of two | `race` | [Racing](#racing-computations) |
+| Take the first answer of a list | `PathOps.raceIO` | [Racing More Than Two](#racing-more-than-two) |
 | Watch a value go by | `peek` | [Debugging with `peek`](#debugging-with-peek) |
 | Fall back from one source to the next | `recoverWith` | [Error Handling Strategies](#error-handling-strategies) |
 | Change to another Path type | `toEitherPath` and others | [Type Conversions](conversions.md) |
@@ -8288,7 +8463,7 @@ So on an eager Path, such as `EitherPath`, both sides of a `zipWith` have run be
 
 `zipWith` says two steps are independent, and on an `IOPath` it still runs them one after the other. When the steps are calls to other services, running them at the same time takes as long as the slower one, not as long as both. The two meet only where the function joins their results.
 
-### Expressing Parallelism with parZipWith
+### Expressing Parallelism with parZipWith {#expressing-parallelism-with-parzipwith}
 
 `parZipWith` is `zipWith` that runs both sides at once. The order service prices delivery from an exchange rate and a courier's quote, which come from two services:
 
@@ -8339,7 +8514,7 @@ but no other plain `ThreadLocal`, and the first failure cancels the other.
 
 `VTaskPath` has the same method, as [VTaskPath](path_vtask.md) shows on this pair of calls, and `VResultPath` runs calls with typed errors at once through [`ForPath.par`](forpath_comprehension.md#forpath-parallel-composition).
 
-### N-ary Parallel Composition
+### N-ary Parallel Composition {#n-ary-parallel-composition}
 
 For three or four `IOPath`s, use `PathOps.parZip3` and `parZip4`:
 
@@ -8352,7 +8527,7 @@ For three or four `IOPath`s, use `PathOps.parZip3` and `parZip4`:
 
 ```
 
-### List Parallelism with parSequenceIO
+### List Parallelism with parSequenceIO {#list-parallelism-with-parsequenceio}
 
 For a number of calls known only when the code runs:
 
@@ -8364,7 +8539,16 @@ For a number of calls known only when the code runs:
 
 ```
 
-### Racing Computations
+`PathOps` has no sequential `sequenceIO`: an `IOPath` is a description, so running a list one after another is a fold over `via`.
+
+`PathOps.parSequenceFuture` gathers a list of `CompletableFuturePath`s into one. They are already running, so a failure cancels none of the others, and the result waits for every one of them before it fails:
+
+<!-- verify -->
+```java
+CompletableFuturePath<List<Data>> all = PathOps.parSequenceFuture(futures);
+```
+
+### Racing Computations {#racing-computations}
 
 `race` starts both and gives the first to succeed:
 
@@ -8392,6 +8576,17 @@ Here are all four, run:
 
 In the last line the first courier cannot be reached, and the race still has an answer.
 
+~~~admonish warning title="Race Caveats"
+A failure does not end the race, so a timer path that throws sets no time
+limit: the race waits for the other path. Use `withTimeout` for a limit. If both
+fail, the first failure is thrown. To take the first to finish, even a failure,
+use [`Scope.firstComplete()`](../monads/vtask_scope.md#choosing-a-joiner). The
+loser is interrupted, and the race returns once it has stopped, so a loser that
+ignores interrupts holds the race until it finishes. It holds up `withTimeout`
+in the same way, unless you put `detachOnCancel()` before it, as
+[Timeouts](path_vtask.md#timeouts) on the VTaskPath page explains.
+~~~
+
 ~~~admonish question title="Checkpoint: one side of a race fails first" id="check-composition-race-failure"
 To give a slow courier a time limit, a path that throws after a delay is raced against its quote. The timer throws first, and the courier answers later with 3.50. What does `unsafeRun()` give?
 ~~~
@@ -8416,9 +8611,41 @@ To give a slow courier a time limit, a path that throws after a delay is raced a
 ```
 ~~~
 
-[race: First to Succeed](advanced_topics.md#race-first-to-succeed) has the detail. For more than two competitors, with `PathOps.raceIO`, and for `CompletableFuturePath`, see [Parallel Execution](advanced_topics.md#parallel-execution).
 
-### Sequential vs Parallel: The Decision
+### Racing More Than Two with raceIO {#racing-more-than-two}
+
+`PathOps.raceIO` races a list of paths, and gives the first to succeed:
+
+<!-- verify -->
+```java
+List<IOPath<Response>> sources = List.of(
+    fetchFromRegionA(),
+    fetchFromRegionB(),
+    fetchFromRegionC()
+);
+
+IOPath<Response> fastest = PathOps.raceIO(sources);
+```
+
+Given an empty `List`, `raceIO` throws an `IllegalArgumentException`. When you
+name the competitors in the code, pass a
+[`NonEmptyList`](../monads/nonemptylist_monad.md) instead. It cannot be empty,
+so there is nothing to catch.
+
+<!-- verify -->
+```java
+NonEmptyList<IOPath<Response>> sources =
+    NonEmptyList.of(fetchFromRegionA(), List.of(fetchFromRegionB(), fetchFromRegionC()));
+
+IOPath<Response> fastest = PathOps.raceIO(sources);
+```
+
+The other race methods on `PathOps` take a `NonEmptyList` too: `firstSuccess`,
+`raceVTask`, `firstVTaskSuccess` and `firstCompletedSuccess`. For a list built
+when the code runs, `NonEmptyList.fromList(list).map(PathOps::raceIO)` races it
+only when it has an element.
+
+### Sequential vs Parallel: The Decision {#sequential-vs-parallel-the-decision}
 
 [Find your pattern](#summary) says which of these fits. In `parZipWith`, `parZip3`, `parZip4`
 and `parSequenceIO`, the first failure interrupts the others partway through and
@@ -9504,8 +9731,8 @@ Data runOrFallBack() {
 | `.delayFrom(RetryAfterHint::read)` | Wait as long as a failure that carries a `RetryAfterHint` asks, up to `maxDelay` |
 
 ~~~admonish tip title="See Also"
-See [Advanced Effect Topics](advanced_topics.md) for comprehensive coverage of
-resilience patterns including resource management with `bracket` and `guarantee`.
+See [Resource Management](path_io.md#resource-management) for `bracket` and `guarantee`,
+and [Resilience Patterns](../resilience/ch_intro.md) for retry, circuit breaker, bulkhead and saga.
 ~~~
 
 ---
@@ -10237,7 +10464,7 @@ resilience. These aren't academic exercises. They're the patterns that emerge
 when simple composition meets real-world demands.
 
 ~~~admonish info title="In this section"
-This page is the narrative tour; the pages under it give API-level reference.
+This page is the narrative tour; the pages it links hold the detail.
 
 - **Environment and request data**: [Reader, State and Writer Paths](advanced_effects.md), with [RequestContext](context_request.md), [SecurityContext](context_security.md) and [Context vs ConfigContext](context_vs_config.md)
 - **Programs as data**: [Effect Handlers](effect_handlers_intro.md)
@@ -10249,11 +10476,11 @@ Assumes comfort with the everyday path types and the ForPath comprehension API.
 ~~~
 
 ~~~admonish info title="What You'll Learn"
-- `TrampolinePath` for stack-safe recursive computations that never overflow
-- `FreePath` and `FreeApPath` for building interpretable domain-specific languages
-- Resource management with `bracket`, `withResource`, and `guarantee`
-- Parallel execution with `parZipWith`, `parSequence`, and `race`
-- Resilience patterns with `RetryPolicy` and configurable backoff strategies
+- Say when a recursion needs `TrampolinePath`, and read one written as steps
+- Read a `FreePath` program, and run it with an in-memory interpreter
+- Release a resource with `bracket`, whatever the use does
+- Take the first of two answers with `race`, and say when `parZipWith` fits instead
+- Put a retry and a fallback in one chain, and find the page that holds each topic's detail
 ~~~
 
 ~~~admonish example title="See Example Code"
@@ -10266,7 +10493,7 @@ Assumes comfort with the everyday path types and the ForPath comprehension API.
 
 ---
 
-## Stack-Safe Recursion with TrampolinePath
+## Stack-Safe Recursion with TrampolinePath {#stack-safe-recursion-with-trampolinepath}
 
 > *"Randy had learned that the science of secrecy was really about recursion.
 > Even after you'd encrypted something, you had to worry about whether the
@@ -10286,124 +10513,32 @@ recursive calls into a loop that consumes constant stack space regardless of
 depth. The recursive structure of your algorithm remains; the stack overflow
 doesn't.
 
-### The Problem
+The [Trampoline](../monads/trampoline_monad.md) page's own example shows the shape. A sum to a million would need a million stack frames. Held as steps, it needs one loop:
 
-Consider calculating factorial recursively:
-
-<!-- verify -->
 ```java
-// This will overflow around n = 10,000
-long factorial(long n) {
-    if (n <= 1) return 1;
-    return n * factorial(n - 1);  // Stack frame per call
-}
-```
-
-Each recursive call adds a stack frame. For large `n`, you exhaust the stack
-before reaching the base case.
-
-### The Solution
-
-`TrampolinePath` separates describing the recursion from executing it:
-
-<!-- verify -->
-```java
-TrampolinePath<BigInteger> factorial(BigInteger n, BigInteger acc) {
-    if (n.compareTo(BigInteger.ONE) <= 0) {
-        return TrampolinePath.done(acc);    // Base case: return immediately
-    }
-    return TrampolinePath.defer(() ->        // Recursive case: describe next step
-        factorial(n.subtract(BigInteger.ONE), n.multiply(acc)));
-}
-
-// Safe for any input size
-BigInteger result = factorial(BigInteger.valueOf(100000), BigInteger.ONE).run();
-```
-
-`TrampolinePath.done(value)` signals completion. `TrampolinePath.defer(supplier)`
-describes the next step without immediately executing it. When you call `run()`,
-the trampoline bounces through the deferred steps in a loop, never growing the
-call stack.
-
-### How It Works
-
-The trampoline maintains a simple loop:
-
-1. Check if the current step is `done` → return the value
-2. If it's `defer` → evaluate the supplier to get the next step
-3. Repeat
-
-This converts stack depth into iteration count. Memory usage stays constant
-regardless of recursion depth.
-
-### Mutual Recursion
-
-Trampolining handles mutual recursion (functions that call each other) with the
-same elegance:
-
-<!-- verify -->
-```java
-TrampolinePath<Boolean> isEven(int n) {
-    if (n == 0) return TrampolinePath.done(true);
-    return TrampolinePath.defer(() -> isOdd(n - 1));
-}
-
-TrampolinePath<Boolean> isOdd(int n) {
-    if (n == 0) return TrampolinePath.done(false);
-    return TrampolinePath.defer(() -> isEven(n - 1));
-}
-
-// Works for any depth
-boolean result = isEven(1_000_000).run();  // true
-```
-
-Without trampolining, `isEven(1_000_000)` would overflow after about 10,000
-calls. With trampolining, it completes in milliseconds.
-
-### Fibonacci with Accumulator
-
-The classic fibonacci benefits from trampolining when using accumulator style:
-
-<!-- verify -->
-```java
-TrampolinePath<BigInteger> fibonacci(int n) {
-    return fibHelper(n, BigInteger.ZERO, BigInteger.ONE);
-}
-
-TrampolinePath<BigInteger> fibHelper(int n, BigInteger a, BigInteger b) {
+  // The same sum, held as steps: defer the deeper call, then map its result
+  static TrampolinePath<Long> sumPath(long n) {
     if (n <= 0) {
-        return TrampolinePath.done(a);
+      return Path.trampolineDone(0L);
     }
-    return TrampolinePath.defer(() -> fibHelper(n - 1, b, a.add(b)));
-}
+    return Path.trampolineDefer(() -> sumPath(n - 1)).map(deeper -> n + deeper);
+  }
 
-// fib(10000) completes without stack overflow
-BigInteger result = fibonacci(10000).run();
 ```
 
-### When to Use TrampolinePath
-
-| Use Case | TrampolinePath? |
-|----------|-----------------|
-| Deeply recursive algorithms (factorial, fibonacci) | Yes |
-| Tree traversal of arbitrary depth | Yes |
-| Mutual recursion patterns | Yes |
-| Interpreter/evaluator implementations | Yes |
-| Shallow recursion (guaranteed < 1000 depth) | Optional |
-| Non-recursive code | No |
-
-### Conversion and Integration
-
-`TrampolinePath` integrates with other Path types:
-
-<!-- verify -->
 ```java
-// Convert to IOPath for deferred execution
-IOPath<Integer> io = computation.toIOPath();
-
-// Convert to LazyPath for memoised evaluation
-LazyPath<Integer> lazy = computation.toLazyPath();
+    long total = sumPath(1_000_000).run();
+    // 500000500000
 ```
+
+`Path.trampolineDone` ends the recursion, and `Path.trampolineDefer` holds the next call without making it. `run()` then works through the held steps in a loop, so the depth of the recursion becomes a count of iterations.
+
+The Trampoline page has the rest:
+
+- [how each kind of recursive call becomes a step](../monads/trampoline_monad.md#each-kind-of-call-as-a-step)
+- [two functions that call each other](../monads/trampoline_monad.md#two-functions-that-call-each-other)
+- the conversions to `IOPath` and `LazyPath`, in its [methods table](../monads/trampoline_monad.md#methods)
+- [when plain recursion is enough](../monads/trampoline_monad.md#when-to-use-trampoline)
 
 ---
 
@@ -10429,157 +10564,49 @@ Free structures (`FreePath` and `FreeApPath`) let you build domain-specific
 languages (DSLs) where the program is *data* that can be inspected, transformed,
 and interpreted later.
 
-### FreePath: The Free Monad
+The order service's cancellation rule is such a program. It asks for a line's price, and cancels the order when the price is over a limit:
 
-`FreePath<F, A>` represents a computation built from a functor `F` that can be
-interpreted into any monad. It supports the full `Chainable` interface: you can
-use `via` to sequence operations where later steps depend on earlier results.
-
-#### Defining a DSL
-
-First, define your DSL operations as a sealed interface:
-
-<!-- verify -->
 ```java
-// A simple Console DSL. Extending Kind gives the algebra the witness
-// FreePath is parameterised by.
-sealed interface ConsoleOp<A> extends Kind<ConsoleOp.Witness, A>
-        permits PrintLine, ReadLine {
-    interface Witness extends WitnessArity<TypeArity.Unary> {}
-}
+  // What the program decided about a line
+  record Decision(String sku, BigDecimal price, boolean cancelled) {}
 
-record PrintLine<A>(String message, A next) implements ConsoleOp<A> {}
-record ReadLine<A>(Function<String, A> cont) implements ConsoleOp<A> {}
+  // Cancels the order if the line costs more than the limit: the second step needs the price
+  static FreePath<OrderOpKind.Witness, Decision> cancelIfOver(
+      UUID orderId, String sku, BigDecimal limit) {
+    return priceOf(sku)
+        .via(
+            price ->
+                price.compareTo(limit) > 0
+                    ? cancel(orderId).map(_ -> new Decision(sku, price, true))
+                    : Path.freePure(new Decision(sku, price, false), ORDER_OPS));
+  }
+
 ```
 
-#### Building Programs
+`priceOf` and `cancel` each hold one instruction, as [Free](../monads/free_monad.md) shows. Calling `cancelIfOver` prices nothing and cancels nothing. An interpreter decides what each step means. Here `InMemoryOrders` is that interpreter, an in-memory store, which is all a test needs:
 
-Lift operations into `FreePath` and compose them:
-
-<!-- verify -->
 ```java
-FreePath<ConsoleOp.Witness, Unit> print(String msg) {
-    return FreePath.liftF(new PrintLine<>(msg, Unit.INSTANCE), consoleFunctor);
-}
+    InMemoryOrders store = new InMemoryOrders();
 
-FreePath<ConsoleOp.Witness, String> readLine() {
-    return FreePath.liftF(new ReadLine<>(s -> s), consoleFunctor);
-}
+    Kind<IdKind.Witness, Decision> ran =
+        cancelIfOver(ORDER, "LAMP", LIMIT).foldMap(store, Instances.monad(id())).runKind();
 
-// Build a program
-FreePath<ConsoleOp.Witness, String> greet =
-    print("What's your name?")
-        .then(() -> readLine())
-        .via(name -> print("Hello, " + name).map(_ -> name));
+    Decision lamp = ID.narrow(ran).value();
+    // Decision[sku=LAMP, price=40.00, cancelled=true]
+
+    boolean cancelled = store.cancelled.contains(ORDER);
+    // true
 ```
 
-The program `greet` doesn't *do* anything yet. It's a data structure describing
-what should happen.
+`foldMap` runs the program through the interpreter into `Id`, the monad that adds nothing, and `ORDER_OPS` is the instruction set's `Functor`.
 
-#### Interpretation
+`FreeApPath` gives up `via`, so no step may depend on an earlier result. In return, the whole program can be inspected before any of it runs, and its independent steps can be batched or run at once.
 
-Interpret the program by providing a natural transformation to a target monad:
+The type pages have the rest:
 
-<!-- verify -->
-```java
-// Real interpreter: performs actual I/O
-Natural<ConsoleOp.Witness, IOKind.Witness> realInterpreter =
-    new Natural<>() {
-        @Override
-        public <A> Kind<IOKind.Witness, A> apply(Kind<ConsoleOp.Witness, A> fa) {
-            return switch ((ConsoleOp<A>) fa) {
-                case PrintLine(var msg, var next) ->
-                    IO.delay(() -> { System.out.println(msg); return next; });
-                case ReadLine(var cont) ->
-                    IO.delay(() -> cont.apply(scanner.nextLine()));
-            };
-        }
-    };
-
-// Execute with real I/O
-GenericPath<IOKind.Witness, String> result = greet.foldMap(realInterpreter, ioMonad);
-String name = IOKindHelper.IO_OP.narrow(result.runKind()).unsafeRunSync();
-```
-
-#### Testing with Mock Interpreters
-
-The same program can be tested without real I/O:
-
-<!-- verify -->
-```java
-// Test interpreter: the same algebra, answered from canned input
-Natural<ConsoleOp.Witness, IOKind.Witness> testInterpreter =
-    new Natural<>() {
-        @Override
-        public <A> Kind<IOKind.Witness, A> apply(Kind<ConsoleOp.Witness, A> fa) {
-            return switch ((ConsoleOp<A>) fa) {
-                case PrintLine<A>(var msg, var next) -> IO.delay(() -> next);
-                case ReadLine<A>(var cont) -> IO.delay(() -> cont.apply("Alice"));
-            };
-        }
-    };
-
-// Same program, different execution
-GenericPath<IOKind.Witness, String> testResult =
-    greet.foldMap(testInterpreter, ioMonad);
-```
-
-### FreeApPath: The Free Applicative
-
-`FreeApPath<F, A>` is more restricted: it implements `Combinable` but **not**
-`Chainable`. You can use `zipWith` to combine independent computations, but
-you cannot use `via` to make one computation depend on another's result.
-
-Why would you want less power? Because the restriction enables *static analysis*.
-Since no step depends on previous results, you can inspect the entire structure
-before running anything.
-
-#### Validation Example
-
-<!-- verify -->
-```java
-// Validation operations, as a Kind so FreeApPath can carry them
-sealed interface ValidationOp<A> extends Kind<ValidationOp.Witness, A>
-        permits ValidateField {
-    interface Witness extends WitnessArity<TypeArity.Unary> {}
-}
-
-record ValidateField<A>(String field, Predicate<String> check, A onSuccess)
-    implements ValidationOp<A> {}
-
-// Build validation program
-FreeApPath<ValidationOp.Witness, User> validateUser =
-    FreeApPath.liftF(new ValidateField<>("name", s -> !s.isBlank(), "name"), valFunctor)
-        .zipWith3(
-            FreeApPath.liftF(new ValidateField<>("email", s -> s.contains("@"), "email"), valFunctor),
-            FreeApPath.liftF(new ValidateField<>("age", s -> Integer.parseInt(s) > 0, "age"), valFunctor),
-            (name, email, age) -> new User(name, email, Integer.parseInt(age))
-        );
-```
-
-All three validations are independent; they can run in parallel, and all errors
-can be collected rather than stopping at the first failure.
-
-### FreePath vs FreeApPath
-
-| Feature | FreePath | FreeApPath |
-|---------|----------|------------|
-| Sequencing (`via`) | Yes | No |
-| Combining (`zipWith`) | Yes | Yes |
-| Static analysis | No (depends on runtime values) | Yes (structure fixed) |
-| Parallel-friendly | No | Yes |
-| Use case | Sequential DSLs | Validation, queries, parallel DSLs |
-
-### When to Use Free Structures
-
-| Scenario | Recommendation |
-|----------|----------------|
-| Testing with mock interpreters | FreePath or FreeApPath |
-| Multiple interpretation strategies | FreePath or FreeApPath |
-| Sequential operations with dependencies | FreePath |
-| Independent operations, all errors wanted | FreeApPath |
-| Static analysis or optimisation | FreeApPath |
-| Simple, one-off computation | Use concrete types directly |
+- [FreePath](path_free.md): [defining the instructions](path_free.md#defining-a-dsl), [writing interpreters](path_free.md#interpreters), and [when to use a Free structure](path_free.md#when-to-use)
+- [FreeApPath](path_freeap.md): [the two compared](path_freeap.md#freepath-vs-freeappath), and static analysis
+- [Effect Handlers](effect_handlers_intro.md): the order service's instruction sets, with the wiring generated
 
 ---
 
@@ -10597,173 +10624,25 @@ absolutely certain the release happens even when something goes wrong.
 
 ### The bracket Pattern {#the-bracket-pattern}
 
-`bracket` is the fundamental resource pattern: acquire, use, release. The release
-*always* runs, regardless of whether the use succeeds or fails:
-
-<!-- verify -->
-```java
-IOPath<String> readFile = IOPath.bracket(
-    () -> openStream("data.txt"),   // acquire
-    stream -> readAll(stream),      // use
-    stream -> closeQuietly(stream)  // release (always runs)
-);
-```
-
-If `readAll` throws, the stream still closes, and the exception propagates once
-the release has run.
-
-`bracket` reports a release that throws as try-with-resources does. When the use
-has failed, `bracket` still throws the use's exception, with the release's
-suppressed onto it, so the log keeps the reason the program failed. After a
-successful use, the release's exception fails the path on its own. `bracketIO`,
-`withResource`, `withResourceIO`, `guarantee` and `guaranteeIO` follow the same
-rule.
+The order service writes each payment to a ledger. `bracket` names the three parts: open, use and release. The release runs whether the write returned or threw, and the path gives the number of lines the ledger then holds:
 
 ```java
-    IOPath<String> report =
-        IOPath.bracket(
-            () -> "connection",
-            _ -> {
-              throw new IllegalStateException("query failed");
-            },
-            _ -> {
-              throw new IllegalArgumentException("close failed");
-            });
+  // Describes the write. No writer is opened, and no line written, until the path is run
+  static IOPath<Integer> recordPayment(Ledger ledger, PaymentReceipt receipt) {
+    return IOPath.bracket(
+        ledger::open,
+        writer -> writer.append(receipt.orderId() + " paid " + receipt.amount()),
+        LedgerWriter::close);
+  }
 
-    Try<String> outcome = report.runSafe();
-    // Failure(java.lang.IllegalStateException: query failed)
-    List<Throwable> suppressed =
-        outcome.fold(failure -> List.of(failure.getSuppressed()), _ -> List.of());
-    // [java.lang.IllegalArgumentException: close failed]
 ```
 
-These methods run the cleanup with the thread's interrupt status cleared,
-whether the use failed or succeeded, so a blocking close is not cut short. They
-restore the status afterwards. That includes a use that caught a cancellation,
-set the status again as Java asks, and returned.
+[IOPath](path_io.md#resource-management) has the rest:
 
-An exception the path holds, such as the one `Path.vtaskFail(e)` fails with, is
-the same instance on every run. So it gathers the cleanup failure of every run,
-as it would under try-with-resources. Create the exception inside the use to
-keep runs apart.
-
-#### bracketIO for Effectful Use
-
-When the use phase itself returns an `IOPath`:
-
-<!-- verify -->
-```java
-IOPath<List<String>> processFile = IOPath.bracketIO(
-    () -> openReader(path),
-    reader -> Path.io(() -> reader.lines().toList()),
-    reader -> closeQuietly(reader)
-);
-```
-
-### withResource for AutoCloseable
-
-When your resource implements `AutoCloseable`, `withResource` provides a
-cleaner syntax:
-
-<!-- verify -->
-```java
-IOPath<List<String>> lines = IOPath.withResource(
-    () -> openReader(path),
-    reader -> reader.lines().toList()
-);
-```
-
-`withResource` closes the reader after use, and reports an exception from
-`close()` as `bracket` reports [a failing release](#the-bracket-pattern). So a
-writer whose final flush fails does not report success. After a successful
-use, `withResource` wraps a checked exception from `close()`. An `IOException`
-becomes an `UncheckedIOException`. Any other checked exception is the cause of
-a `RuntimeException`. `getCause()` returns the original. An `InterruptedException`
-from `close()` also sets the thread's interrupt status, whether the use failed
-or succeeded.
-
-```java
-    AutoCloseable writer =
-        () -> {
-          throw new IOException("final flush failed");
-        };
-
-    Try<String> saved = IOPath.withResource(() -> writer, _ -> "saved").runSafe();
-    // Failure(java.io.UncheckedIOException: java.io.IOException: final flush failed)
-```
-
-After a failed use, `withResource` suppresses the exception from `close()` onto
-the use's exception, as `close()` threw it. An acquire that returns null fails
-the path with a `NullPointerException` before the use runs.
-
-#### withResourceIO Variant
-
-<!-- verify -->
-```java
-IOPath<Config> config = IOPath.withResourceIO(
-    () -> openStream("config.json"),
-    stream -> Path.io(() -> parseConfig(stream))
-);
-
-// The acquire can throw a checked exception. Use Path.ioCallable for
-// a checked call in the use path.
-```
-
-### guarantee for Cleanup Actions
-
-Sometimes you don't need acquire/release semantics; you just need to ensure
-something runs after a computation completes:
-
-<!-- verify -->
-```java
-IOPath<Result> computation = fetchData()
-    .guarantee(() -> log.info("Fetch completed"));
-```
-
-`guarantee` runs the finaliser whether `fetchData()` succeeds or fails, and
-reports a finaliser that throws as `bracket` reports
-[a failing release](#the-bracket-pattern). `VTaskPath.guarantee` reports a
-failing finaliser the same way.
-
-#### guaranteeIO for Effectful Cleanup
-
-<!-- verify -->
-```java
-IOPath<Result> withCleanup = process()
-    .guaranteeIO(Path.ioRunnable(() -> cleanup()));
-```
-
-### Nested Resources
-
-Nest `withResourceIO` calls when each resource needs the previous one.
-
-<!-- verify -->
-```java
-IOPath<List<Row>> nested = IOPath.withResourceIO(
-    () -> acquireConnection(),
-    connection -> IOPath.withResourceIO(
-        () -> connection.prepareStatement(sql),
-        statement -> IOPath.withResourceIO(
-            statement::executeQuery,
-            resultSet -> Path.ioCallable(() -> processResults(resultSet))
-        )
-    )
-);
-```
-
-Resources are released in reverse order: result set, then statement, then
-connection. If any step fails, all acquired resources are still released.
-
-### Resource Pattern Summary
-
-| Pattern | Use Case |
-|---------|----------|
-| `bracket` | Acquire/use/release with custom cleanup |
-| `bracketIO` | Same, but use returns IOPath |
-| `withResource` | AutoCloseable resources |
-| `withResourceIO` | AutoCloseable with IOPath use |
-| `guarantee` | Ensure cleanup runs after computation |
-| `guaranteeIO` | Effectful cleanup |
+- [`bracket` and `bracketIO`](path_io.md#bracket), and [`withResource`](path_io.md#withresource) for an `AutoCloseable`
+- [`guarantee`](path_io.md#guarantee), for a cleanup with no resource to open
+- [nested resources](path_io.md#nested-resources), released in reverse order
+- [which exception is reported when the release itself throws](path_io.md#when-the-release-throws)
 
 ---
 
@@ -10774,161 +10653,33 @@ connection. If any step fails, all acquired resources are still released.
 >
 > — Neal Stephenson, *Cryptonomicon*
 
-*Looking for parallel ForPath comprehensions specifically? See [ForPath Parallel Composition](forpath_comprehension.md#forpath-parallel-composition). This section covers parallel primitives across path types: `parZipWith`, `parSequence`, and `race`.*
+*Looking for parallel ForPath comprehensions specifically? See [ForPath Parallel Composition](forpath_comprehension.md#forpath-parallel-composition). This section is the narrative: why independent calls need not wait for each other.*
 
 Some computations are independent. Fetching user data and fetching preferences
 don't depend on each other; why wait for one to finish before starting the other?
 
-### parZipWith: Binary Parallelism
+The order service asks two couriers for a delivery quote, and takes whichever answers first:
 
-`parZipWith` runs two `IOPath` computations concurrently and combines their
-results:
-
-<!-- verify -->
 ```java
-IOPath<String> fetchUser = Path.vtask(() -> {
-    Thread.sleep(100);           // a Callable may throw; a Supplier may not
-    return "User123";
-}).toIOPath();
+  // Two couriers asked at the same time: the first to answer wins, and a failure does not
+  static IOPath<BigDecimal> firstQuote(Courier one, Courier other, Order order) {
+    return quote(one, order).race(quote(other, order));
+  }
 
-IOPath<String> fetchPrefs = Path.vtask(() -> {
-    Thread.sleep(100);
-    return "DarkMode";
-}).toIOPath();
-
-// Sequential: ~200ms (100ms + 100ms)
-IOPath<String> sequential = fetchUser.zipWith(fetchPrefs, (u, p) -> u + "/" + p);
-
-// Parallel: ~100ms (max of both)
-IOPath<String> parallel = fetchUser.parZipWith(fetchPrefs, (u, p) -> u + "/" + p);
 ```
 
-The operations are the same; the execution strategy differs.
+`quote` wraps a courier's blocking call in an `IOPath`. Both calls start at once, each on a virtual thread of its own. A courier that fails leaves the race to the other, so one outage does not lose the quote. When both answers are needed, `parZipWith` makes the two calls at once and joins their results.
 
-### parZip3 and parZip4
+[Parallel Composition](composition.md#parallel-composition) has the rest:
 
-For three or four independent computations, use `PathOps` utilities:
-
-<!-- verify -->
-```java
-IOPath<Dashboard> dashboard = PathOps.parZip3(
-    fetchMetrics(),
-    fetchAlerts(),
-    fetchUsers(),
-    Dashboard::new
-);
-
-IOPath<Report> report = PathOps.parZip4(
-    fetchSales(),
-    fetchInventory(),
-    fetchCustomers(),
-    fetchTrends(),
-    Report::new
-);
-```
-
-All operations start immediately, each on a virtual thread of its own. The
-result is available when all complete, and the first failure cancels the others.
-
-### parSequenceIO: List Parallelism
-
-When you have a dynamic number of independent operations:
-
-<!-- verify -->
-```java
-List<IOPath<User>> fetches = userIds.stream()
-    .map(id -> Path.io(() -> userService.fetch(id)))
-    .toList();
-
-// There is no sequential `sequenceIO`: an IOPath is a description, so running a
-// list of them one after another is a fold over `via`. What PathOps offers is
-// the parallel form.
-// Parallel: ~1 * fetchTime, each fetch on a virtual thread of its own
-IOPath<List<User>> parallel = PathOps.parSequenceIO(fetches);
-```
-
-### parSequenceFuture for CompletableFuturePath
-
-The same pattern works with `CompletableFuturePath`:
-
-<!-- verify -->
-```java
-CompletableFuturePath<List<Data>> all = PathOps.parSequenceFuture(futures);
-```
-
-### race: First to Succeed
-
-Sometimes you want whichever succeeds first:
-
-<!-- verify -->
-```java
-IOPath<Config> primary = Path.io(() -> fetchFromPrimary());
-IOPath<Config> backup = Path.io(() -> fetchFromBackup());
-
-// Returns the first config to arrive; if one fetch fails, the other can still win
-IOPath<Config> fastest = primary.race(backup);
-```
-
-~~~admonish warning title="Race Caveats"
-A failure does not end the race, so a timer path that throws sets no time
-limit: the race waits for the other path. Use `withTimeout` for a limit. If both
-fail, the first failure is thrown. To take the first to finish, even a failure,
-use [`Scope.firstComplete()`](../monads/vtask_scope.md#choosing-a-joiner). The
-loser is interrupted, and the race returns once it has stopped, so a loser that
-ignores interrupts holds the race until it finishes.
-~~~
-
-### raceIO for Multiple Competitors
-
-<!-- verify -->
-```java
-List<IOPath<Response>> sources = List.of(
-    fetchFromRegionA(),
-    fetchFromRegionB(),
-    fetchFromRegionC()
-);
-
-IOPath<Response> fastest = PathOps.raceIO(sources);
-```
-
-When the competitors are statically known, the `List` overload's empty-list
-guard is avoidable. Pass a [`NonEmptyList`](../monads/nonemptylist_monad.md)
-instead and the call is total: there is no empty case to throw on, so no
-`IllegalArgumentException` to catch.
-
-<!-- verify -->
-```java
-NonEmptyList<IOPath<Response>> sources =
-    NonEmptyList.of(fetchFromRegionA(), List.of(fetchFromRegionB(), fetchFromRegionC()));
-
-IOPath<Response> fastest = PathOps.raceIO(sources);
-```
-
-The same typed overload exists for `firstSuccess`, `raceVTask`,
-`firstVTaskSuccess`, and `firstCompletedSuccess`. For a runtime-sized list,
-bridge the empty case to a value with
-`NonEmptyList.fromList(list).map(PathOps::raceIO)`.
-
-### Sequential vs Parallel: The Decision
-
-| Scenario | Use |
-|----------|-----|
-| B needs A's result | `via` (sequential) |
-| A and B independent, need both | `parZipWith` |
-| 3-4 independent operations | `parZip3`, `parZip4` |
-| List of independent operations | `parSequenceIO` |
-| Want the first success of two alternatives | `race` |
-| Want the first success of a list of alternatives | `raceIO` |
-
-A forked step sees no plain `ThreadLocal` unless it is
-[registered](../monads/context_scoped.md#a-thread-local-of-your-own). In `parZipWith`, `parZip3`, `parZip4`
-and `parSequenceIO`, the first failure interrupts the others partway through and
-stops any not yet started; in a race, a failure leaves the race to the others. When in doubt, prefer
-sequential; parallelise when profiling shows it matters.
+- [`parZipWith`](composition.md#expressing-parallelism-with-parzipwith), with [`parZip3` and `parZip4`](composition.md#n-ary-parallel-composition) for three or four calls
+- [`parSequenceIO`](composition.md#list-parallelism-with-parsequenceio), for a list of calls
+- [`race`](composition.md#racing-computations), with what a race does not do, and [`raceIO`](composition.md#racing-more-than-two) for more than two
+- [when to stay sequential](composition.md#sequential-vs-parallel-the-decision)
 
 ---
 
-## Resilience Patterns
+## Resilience Patterns {#resilience-patterns}
 
 > *"The protocol specified exponential backoff: wait one second, try again;
 > wait two seconds, try again; wait four seconds..."*
@@ -10940,97 +10691,7 @@ sequential; parallelise when profiling shows it matters.
 Networks fail. Services timeout. Databases hiccup. Resilient code doesn't
 assume success; it plans for failure and recovers gracefully.
 
-### RetryPolicy
-
-`RetryPolicy` encapsulates retry strategy: how many attempts, how long between
-them, which failures to retry:
-
-<!-- verify -->
-```java
-// Fixed delay: 100ms between each of 3 attempts
-RetryPolicy fixed = RetryPolicy.fixed(3, Duration.ofMillis(100));
-
-// Exponential backoff: 1s, 2s, 4s, 8s...
-RetryPolicy exponential = RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1));
-
-// With jitter to prevent thundering herd
-RetryPolicy jittered = RetryPolicy.exponentialBackoffWithJitter(5, Duration.ofSeconds(1));
-```
-
-### Understanding Backoff Strategies
-
-| Strategy | Delays | Use Case |
-|----------|--------|----------|
-| Fixed | 100ms, 100ms, 100ms | Known recovery time |
-| Exponential | 1s, 2s, 4s, 8s | Unknown recovery time |
-| Exponential + Jitter | ~1s, ~2s, ~4s (randomised) | Multiple clients retrying |
-
-Jitter adds randomisation to prevent the "thundering herd" problem where many
-clients retry at exactly the same moment, overwhelming a recovering service.
-
-### Configuring Retry Behaviour
-
-Policies are immutable but configurable through builder-style methods:
-
-<!-- verify -->
-```java
-RetryPolicy policy = RetryPolicy.exponentialBackoff(5, Duration.ofMillis(100))
-    .withMaxDelay(Duration.ofSeconds(30))   // Cap maximum wait
-    .retryOn(IOException.class);             // Only retry I/O errors
-```
-
-#### Custom Retry Predicates
-
-<!-- verify -->
-```java
-RetryPolicy selective = RetryPolicy.fixed(3, Duration.ofMillis(100))
-    .retryIf(ex ->
-        ex instanceof IOException ||
-        ex instanceof TimeoutException ||
-        (ex instanceof HttpException http && http.statusCode() >= 500));
-```
-
-### Using withRetry
-
-`IOPath` and `CompletableFuturePath` integrate directly with retry policies:
-
-<!-- verify -->
-```java
-IOPath<Response> resilient = Path.io(() -> httpClient.get(url))
-    .withRetry(RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)));
-```
-
-#### Convenience Method
-
-For simple cases with default exponential backoff:
-
-<!-- verify -->
-```java
-IOPath<Response> simple = Path.io(() -> httpClient.get(url))
-    .retry(3, Duration.ofSeconds(1));  // 3 attempts, backing off from a second
-```
-
-### Handling Exhausted Retries
-
-When all attempts fail, `RetryExhaustedException` is thrown with the last
-failure as its cause:
-
-<!-- verify -->
-```java
-Data runOrFallBack(IOPath<Data> resilient) {
-    try {
-        return resilient.unsafeRun();
-    } catch (RetryExhaustedException e) {
-        log.error("All retries failed: {}", e.getMessage());
-        Throwable lastFailure = e.getCause();
-        return fallbackValue;
-    }
-}
-```
-
-### Combining Resilience Patterns
-
-Retry composes with other Path operations:
+A retry is a step in a chain like any other, so it composes with the recovery methods. Here the primary source is retried with exponential backoff. A backup takes over when those attempts run out, and a default ends the chain:
 
 <!-- verify -->
 ```java
@@ -11047,49 +10708,28 @@ IOPath<Data> robust = Path.io(() -> primarySource.fetch())
     });
 ```
 
-### Retry with Resource Management
+`IOPath`, `VTaskPath` and `CompletableFuturePath` each take a policy through `withRetry`. The Resilience pages have the rest:
 
-<!-- verify -->
-```java
-IOPath<Result> resilientWithResource = IOPath.withResourceIO(
-    Fixture::acquireConnection,
-    conn -> Path.io(() -> conn.execute(query))
-        .withRetry(RetryPolicy.fixed(3, Duration.ofMillis(50)))
-);
-```
-
-The connection is acquired once; the query is retried within that connection.
-
-### Retry Pattern Quick Reference
-
-| Pattern | Code |
-|---------|------|
-| Fixed delay | `RetryPolicy.fixed(3, Duration.ofMillis(100))` |
-| Exponential backoff | `RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1))` |
-| With jitter | `RetryPolicy.exponentialBackoffWithJitter(5, Duration.ofSeconds(1))` |
-| Cap max delay | `.withMaxDelay(Duration.ofSeconds(30))` |
-| Retry specific errors | `.retryOn(IOException.class)` |
-| Custom predicate | `.retryIf(ex -> ...)` |
-| Let the failure choose the wait | `.delayFrom(RetryAfterHint::read)` |
-| Apply to IOPath | `path.withRetry(policy)` |
-| Simple retry | `path.retry(3, Duration.ofMillis(100))` |
+- [Retry](../resilience/retry.md): [the policies](../resilience/retry.md#retrypolicy), [choosing a backoff](../resilience/retry.md#choosing-a-backoff-strategy), and [what happens when the attempts run out](../resilience/retry.md#handling-exhausted-retries)
+- [Combined Patterns](../resilience/combined.md): the order in which retry, circuit breaker, bulkhead and timeout wrap one another
+- [IOPath](path_io.md#retry-inside-a-resource): a retry inside an open resource
 
 ---
 
 ## Summary
 
-| Capability | Type/Method | Use Case |
-|------------|-------------|----------|
-| Stack-safe recursion | `TrampolinePath` | Deep recursion, mutual recursion |
-| Monadic DSLs | `FreePath` | Interpretable sequential programs |
-| Applicative DSLs | `FreeApPath` | Static analysis, parallel-friendly programs |
-| Resource safety | `bracket`, `withResource` | Files, connections, cleanup |
-| Cleanup guarantee | `guarantee` | Ensure finalisers run |
-| Parallel binary | `parZipWith` | Two independent computations |
-| Parallel n-ary | `parZip3`, `parZip4` | 3-4 independent computations |
-| Parallel list | `parSequenceIO` | Dynamic number of computations |
-| First success | `race`, `raceIO` | Redundant sources |
-| Retry with backoff | `RetryPolicy`, `withRetry` | Transient failures |
+| Capability | Type/Method | Use Case | Taught on |
+|------------|-------------|----------|-----------|
+| Stack-safe recursion | `TrampolinePath` | Deep recursion, mutual recursion | [Trampoline](../monads/trampoline_monad.md) |
+| Monadic DSLs | `FreePath` | Interpretable sequential programs | [FreePath](path_free.md) |
+| Applicative DSLs | `FreeApPath` | Static analysis, parallel-friendly programs | [FreeApPath](path_freeap.md) |
+| Resource safety | `bracket`, `withResource` | Files, connections, cleanup | [IOPath](path_io.md#resource-management) |
+| Cleanup guarantee | `guarantee` | Ensure finalisers run | [IOPath](path_io.md#guarantee) |
+| Parallel binary | `parZipWith` | Two independent computations | [Composition Patterns](composition.md#parallel-composition) |
+| Parallel n-ary | `parZip3`, `parZip4` | 3-4 independent computations | [Composition Patterns](composition.md#n-ary-parallel-composition) |
+| Parallel list | `parSequenceIO` | Dynamic number of computations | [Composition Patterns](composition.md#list-parallelism-with-parsequenceio) |
+| First success | `race`, `raceIO` | Redundant sources | [Composition Patterns](composition.md#racing-computations) |
+| Retry with backoff | `RetryPolicy`, `withRetry` | Transient failures | [Retry](../resilience/retry.md) |
 
 These patterns are the fragments Stephenson described: individually useful,
 collectively transformative. Combined with the core Path types from earlier
@@ -11109,6 +10749,8 @@ systems that handle the full spectrum of real-world complexity.
 **Next:** [Reader, State and Writer Paths](advanced_effects.md)
 
 <!-- Source: effect/advanced_effects.md -->
+
+<!-- description: Read shared configuration, carry state from step to step, and keep a log beside a result in Java with ReaderPath, WithStatePath and WriterPath. -->
 
 # Reader, State and Writer Paths
 
@@ -11160,6 +10802,30 @@ Think of it as **implicit parameter passing**. Instead of threading a
 `Config` or `DatabaseConnection` through every method signature, you
 describe computations that *assume* the environment exists, then provide
 it once at the edge of your system.
+
+### In use: a quote under two configurations {#readerpath-in-use}
+
+The order service prices an order from a `PricingConfig`: the VAT rate, the delivery charge and the order value from which delivery is free. A quote gives the usual price and the members' price, and for a member delivery is always free. It reads the same configuration twice, once as it is and once changed for one reader alone:
+
+```java
+  // The configuration a member sees: the same, with delivery free on every order
+  static PricingConfig forMembers(PricingConfig config) {
+    return new PricingConfig(config.vatRate(), config.deliveryCharge(), BigDecimal.ZERO);
+  }
+
+  static ReaderPath<PricingConfig, String> quote(Order order) {
+    ReaderPath<PricingConfig, BigDecimal> usual = Path.reader(toPay(order));
+    ReaderPath<PricingConfig, BigDecimal> members = usual.local(ReaderBook::forMembers);
+    return usual.zipWith(members, (pay, memberPays) -> pay + ", or " + memberPays + " for members");
+  }
+
+```
+
+```java
+    String quoted = quote(LAMP_ORDER).run(STANDARD);
+```
+
+`quoted` is `"53.94, or 48.00 for members"`. `toPay` is the order's total as a `Reader`. The configuration is passed once, at `run`, and no pricing step takes it as a parameter. [On a `ReaderPath`](../monads/reader_monad.md#on-a-readerpath), on the Reader page, builds this example up from the type.
 
 ### Why Reader?
 
@@ -11352,6 +11018,28 @@ current state, produce a value, and update the state for subsequent steps.
 Unlike mutable state, `WithStatePath` keeps everything pure: the "mutation"
 is actually a transformation that produces new state values.
 
+### In use: a basket checked line by line {#withstatepath-in-use}
+
+At checkout the order service adds each line to the basket only while the total stays within a limit. Each line is handed the basket the line before it left, which is state carried from step to step with no mutable variable:
+
+```java
+  // zipWith runs the second path on the basket the first one left
+  static WithStatePath<Basket, String> checkout(List<LineItem> lines) {
+    return Path.state(addAll(lines))
+        .zipWith(
+            WithStatePath.inspect(Basket::total),
+            (refused, total) ->
+                refused.isEmpty() ? "pay " + total : "pay " + total + ", refused " + refused);
+  }
+
+```
+
+```java
+    String receipt = checkout(List.of(LAMP, SOFA, BULBS)).evalState(Basket.EMPTY);
+```
+
+`receipt` is `"pay 50.00, refused [SOFA]"`. The sofa would take the basket over 100.00, so `addAll` refuses it, and the bulbs still go in. [On a `WithStatePath`](../monads/state_monad.md#on-a-withstatepath), on the State page, builds this example up from the type.
+
 ### Why State?
 
 Consider tracking statistics through a pipeline:
@@ -11465,6 +11153,29 @@ Counter finalState = computation.execState(initial);
 produces both a value and accumulated output. The output (type `W`) is
 combined using a `Monoid`, allowing automatic aggregation of logs, metrics,
 or any combinable data.
+
+### In use: an order fulfilled, with its audit trail {#writerpath-in-use}
+
+Fulfilling an order takes several steps, and the service keeps a line for the audit trail at each. A `WriterPath` carries the lines beside the result and joins them itself. `pay` and `ship` each return a `Writer` holding the order and one audit entry. `emailCustomer` has only an entry to add, so its `Writer` holds `Unit`, and the last `map` puts the shipped order back as the result. `AUDIT` is the `Monoid` that joins the entries:
+
+```java
+  // A WriterPath holds the Monoid, so via is given only the next step
+  static WriterPath<List<AuditEntry>, Order> fulfilOnPath(Order order) {
+    return Path.writer(pay(order), AUDIT)
+        .via(paid -> Path.writer(ship(paid), AUDIT))
+        .via(shipped -> Path.writer(emailCustomer(shipped), AUDIT).map(_ -> shipped));
+  }
+
+```
+
+```java
+    WriterPath<List<AuditEntry>, Order> onPath = fulfilOnPath(NEW_ORDER);
+
+    boolean sameAsWriter = onPath.run().equals(fulfil(NEW_ORDER));
+    // true
+```
+
+`fulfil` is the same three steps chained on a plain `Writer`, whose log reads `[paid, shipped, customer emailed]`, and the path gives the same `Writer`. `run()` gives that `Writer`, `value()` the result and `written()` the log. [On a `WriterPath`](../monads/writer_monad.md#on-a-writerpath), on the Writer page, builds this example up from the type.
 
 ### Why Writer?
 
@@ -11705,6 +11416,8 @@ The systems remain subtle and pervasive, but no longer tyrannical.
 
 <!-- Source: effect/context_request.md -->
 
+<!-- description: Carry a trace id, a tenant or a deadline through a Java request without passing parameters, using RequestContext's ScopedValue keys, and know which forked work sees them. -->
+
 # RequestContext: Request-Scoped Patterns
 
 > *"Never get out of the boat. Absolutely goddamn right. Unless you were goin' all the way."*
@@ -11720,6 +11433,16 @@ A request enters your system and begins its journey through layers of services, 
 That small fire is the context you propagate: trace IDs, correlation identifiers, locale preferences, timing information. It may seem like overhead, but when a production incident strikes at 3 AM, that carefully preserved context is the difference between a five-minute diagnosis and a five-hour nightmare.
 
 `RequestContext` provides pre-built patterns for the most common request-scoped values. [`Par`](../monads/vtask_monad.md#parallel-composition-with-par) and [`Scope`](../monads/vtask_scope.md) run tasks at the same time on virtual threads, and the tasks they fork see these values too. [Integration with VTask and Scope](#integration-with-vtask-and-scope) says which threads do not.
+
+~~~admonish note title="Two things are called context"
+This page is about request data bound to the running thread in a `ScopedValue`: a trace id, a tenant, a deadline. `ErrorContext`, `ConfigContext` and their siblings are another thing, most of them a wrapper over a monad transformer, and the [Transformers chapter](../transformers/ch_intro.md) lists them. [Context vs ConfigContext](context_vs_config.md) sets the two side by side.
+~~~
+
+~~~admonish tip title="Coming from the logging MDC or Spring Security?"
+- **The MDC is a `ThreadLocal`, and a `ScopedValue` is not.** `MDC.get("traceId")` does not see `TRACE_ID`. [Bridging to SLF4J MDC](#bridging-to-slf4j-mdc) copies one to the other, and says when the MDC reaches a forked task.
+- **Spring Security's `SecurityContextHolder` is a separate store, and this library's `SecurityContext` does not read it.** [Establishing Security Context](context_security.md#establishing-security-context) shows the servlet filter where you bind the signed-in user.
+- **Does a forked task see it?** [Integration with VTask and Scope](#integration-with-vtask-and-scope) lists, operator by operator, which work sees the request and which does not.
+~~~
 
 ~~~admonish info title="What You'll Learn"
 - Defining and using standard request context values
@@ -12577,6 +12300,8 @@ Practise request tracing patterns in [Tutorial 03: RequestContext Patterns](http
 
 <!-- Source: effect/context_security.md -->
 
+<!-- description: Carry the signed-in user through a Java request with SecurityContext, check roles and permissions where the work is done, and know which forked work sees the principal. -->
+
 # SecurityContext: Authentication and Authorisation Patterns
 
 > *"The thing about a shark, it's got lifeless eyes, black eyes, like a doll's eyes. When it comes at you it doesn't seem to be livin'... until he bites you."*
@@ -13264,6 +12989,8 @@ Practise security patterns in [Tutorial 04: SecurityContext Patterns](https://gi
 
 <!-- Source: effect/context_vs_config.md -->
 
+<!-- description: Choose between Context, which reads a value bound to the running thread, and ConfigContext, which passes an environment explicitly through a transformer. -->
+
 # Context vs ConfigContext: Choosing the Right Tool
 
 > *"If the rule you followed brought you to this, of what use was the rule?"*
@@ -13921,7 +13648,7 @@ All three capabilities share the same building blocks: records, sealed interface
 
 ## The Idea: Programs as Data Structures
 
-If you have used sealed interfaces and records in Java 21+, you already know the foundation.
+If you have used sealed interfaces and records, you already know the foundation.
 
 An *effect algebra* is a sealed interface where each permitted record represents an operation. This is standard Data Oriented Programming:
 
@@ -13980,7 +13707,7 @@ Java's evolution toward Data Oriented Programming provides exactly the building 
 | **Sealed interfaces** | Exhaustive type hierarchies | Closed sets of operations (effect algebras) |
 | **Pattern matching** | Deconstructing data | Interpreting operations in handlers |
 
-This is not exotic functional programming imported from Haskell. It is standard Java 25+ patterns applied to domain workflows. A `switch` expression over a sealed interface is how you write an interpreter:
+This is not exotic functional programming imported from Haskell. It is standard Java patterns applied to domain workflows. A `switch` expression over a sealed interface is how you write an interpreter:
 
 <!-- verify -->
 ```java
@@ -14122,6 +13849,8 @@ The Free program is the functional core: pure, testable, inspectable. The Spring
 
 <!-- Source: effect/effect_handlers.md -->
 
+<!-- description: Reference for effect handlers in Higher-Kinded-J: define an instruction set with @EffectAlgebra, compose two with @ComposeEffects, write a program and run it with an interpreter. -->
+
 # Effect Handler Reference
 
 Algebraic-effect-style programming via Free monads and interpreters.
@@ -14171,25 +13900,46 @@ Each record carries a `Function` that transforms the operation's result, just li
 See the [terminology bridge](effect_handlers_intro.md#terminology-bridge-fp-concepts-in-java-terms) for more.
 ~~~
 
-<!-- verify -->
+The order service's instructions are one such set: price an item, and cancel an order.
+
 ```java
+/**
+ * The order service's instructions, held as data so that a program built from them can be inspected
+ * before an interpreter runs it. {@code @EffectAlgebra} generates the {@code Kind} encoding, the
+ * {@code Functor}, the interpreter base class and the {@code Free} constructors.
+ */
+@NullMarked
 @EffectAlgebra
-public sealed interface ConsoleOp<A>
-    permits ConsoleOp.ReadLine, ConsoleOp.PrintLine {
+public sealed interface OrderOp<A> permits OrderOp.PriceOf, OrderOp.Cancel {
 
-  <B> ConsoleOp<B> mapK(Function<? super A, ? extends B> f);
+  /** Maps a function over the result type. */
+  <B> OrderOp<B> mapK(Function<? super A, ? extends B> f);
 
-  record ReadLine<A>(Function<String, A> k) implements ConsoleOp<A> {
+  /**
+   * Looks up the price of a SKU.
+   *
+   * @param sku the SKU to price
+   * @param k continuation from the price to {@code A}
+   * @param <A> the result type
+   */
+  record PriceOf<A>(String sku, Function<BigDecimal, A> k) implements OrderOp<A> {
     @Override
-    public <B> ConsoleOp<B> mapK(Function<? super A, ? extends B> f) {
-      return new ReadLine<>(k.andThen(f));
+    public <B> OrderOp<B> mapK(Function<? super A, ? extends B> f) {
+      return new PriceOf<>(sku, k.andThen(f));
     }
   }
 
-  record PrintLine<A>(String message, Function<Unit, A> k) implements ConsoleOp<A> {
+  /**
+   * Cancels an order.
+   *
+   * @param orderId the order to cancel
+   * @param k continuation from {@link Unit} to {@code A}
+   * @param <A> the result type
+   */
+  record Cancel<A>(UUID orderId, Function<Unit, A> k) implements OrderOp<A> {
     @Override
-    public <B> ConsoleOp<B> mapK(Function<? super A, ? extends B> f) {
-      return new PrintLine<>(message, k.andThen(f));
+    public <B> OrderOp<B> mapK(Function<? super A, ? extends B> f) {
+      return new Cancel<>(orderId, k.andThen(f));
     }
   }
 }
@@ -14205,35 +13955,47 @@ The `@EffectAlgebra` processor generates:
 
 | Generated Class | Purpose |
 |---|---|
-| `ConsoleOpKind` | HKT marker + Witness |
-| `ConsoleOpKindHelper` | widen/narrow conversions |
-| `ConsoleOpFunctor` | Functor instance (delegates to `mapK`) |
-| `ConsoleOpOps` | Smart constructors + `Bound` class |
-| `ConsoleOpInterpreter` | Abstract interpreter skeleton |
+| `OrderOpKind` | HKT marker + Witness |
+| `OrderOpKindHelper` | widen/narrow conversions |
+| `OrderOpFunctor` | Functor instance (delegates to `mapK`) |
+| `OrderOpOps` | Smart constructors + `Bound` class |
+| `OrderOpInterpreter` | Abstract interpreter skeleton |
 
 The interpreter dispatches with a pattern `switch`, which javac accepts from Java 21, so `@EffectAlgebra` refuses an algebra compiled at Java 17 to 20, and `@ComposeEffects` a field naming one. Compile at release 25 or later, as [Manual Setup](../tooling/manual_setup.md#maven-manual-setup) sets it.
 
 ## Composing Effects
 
-For programs using multiple effects, `@ComposeEffects` generates composition infrastructure —
-inject instances, a composed functor, and a `BoundSet`:
+For programs using more than one set, `@ComposeEffects` generates the plumbing: an `Inject` for each set, a composed functor and a `BoundSet`.
 
-<!-- verify -->
+The service has a second set, `NoticeOp`, with one instruction that sends a customer a notice. `OrderEffects` names the two:
+
 ```java
+/**
+ * The order service's two instruction sets as one. {@code @ComposeEffects} generates {@code
+ * OrderEffectsSupport}, with an {@code Inject} for each set, the pair's {@code Functor} and a
+ * {@code BoundSet} to hold each set's constructors.
+ */
+@NullMarked
 @ComposeEffects
-public record AppEffects(
-    Class<ConsoleOp<?>> console,
-    Class<DbOp<?>> db) {}
+public record OrderEffects(Class<OrderOp<?>> orders, Class<NoticeOp<?>> notices) {}
 ```
 
 Each field must be a `Class<XOp<?>>` naming an `@EffectAlgebra`. That is what lets the generated
-`AppEffectsSupport` spell the composed witness, so its factories carry it:
+`OrderEffectsSupport` spell the composed witness, so its factories carry it. The generated
+`injectOrders()` and `injectNotices()` return the same `Inject`s as these two, written by hand:
 
-<!-- verify -->
 ```java
-Inject<ConsoleOpKind.Witness,
-        EitherFKind.Witness<ConsoleOpKind.Witness, DbOpKind.Witness>>
-    injectConsole = AppEffectsSupport.injectConsole();
+  // What OrderEffectsSupport's two Injects are: orders go on the left, notices on the right
+  @SuppressWarnings("migration-nudge") // shows what @ComposeEffects generates
+  static final Inject<
+          OrderOpKind.Witness, EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      INTO_ORDERS = InjectInstances.injectLeft();
+
+  @SuppressWarnings("migration-nudge") // shows what @ComposeEffects generates
+  static final Inject<
+          NoticeOpKind.Witness, EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      INTO_NOTICES = InjectInstances.injectRight();
+
 ```
 
 The composition fixes the witness, so `BoundSet` takes no type parameter and each of its
@@ -14241,24 +14003,56 @@ components is that algebra's `Bound` at the composed type.
 
 ## Writing Programs
 
-Programs use `Bound` instances from the `BoundSet`. `@ComposeEffects` generates the `BoundSet`
-record but no factory for it, so build one from the generated `inject` methods, the composed
-functor and each algebra's `boundTo`. The `Function.identity()` continuation returns the natural
-result type directly:
+A program is built from each set's generated constructors, bound to its side of the pair. Build each `Bound` from the generated `inject` method, the composed functor and the algebra's `boundTo`:
 
-<!-- verify -->
 ```java
-var functor = AppEffectsSupport.functor(ConsoleOpFunctor.instance(), DbOpFunctor.instance());
-var bounds = new AppEffectsSupport.BoundSet(
-    ConsoleOpOps.boundTo(AppEffectsSupport.injectConsole(), functor),
-    DbOpOps.boundTo(AppEffectsSupport.injectDb(), functor));
-var console = bounds.console();
-var db = bounds.db();
+  // The pair's Functor maps an instruction from either set
+  static final EitherFFunctor<OrderOpKind.Witness, NoticeOpKind.Witness> ORDERS_AND_NOTICES =
+      OrderEffectsSupport.functor(OrderOpFunctor.instance(), NoticeOpFunctor.instance());
 
-Free<EitherFKind.Witness<ConsoleOpKind.Witness, DbOpKind.Witness>, String> program =
-    console.readLine(Function.identity())
-        .flatMap(name -> db.save(name, Function.identity()));
+  // Each set's generated constructors, bound to its side of the pair
+  static final OrderOpOps.Bound<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      ORDERS = OrderOpOps.boundTo(OrderEffectsSupport.injectOrders(), ORDERS_AND_NOTICES);
+  static final NoticeOpOps.Bound<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      NOTICES = NoticeOpOps.boundTo(OrderEffectsSupport.injectNotices(), ORDERS_AND_NOTICES);
+
 ```
+
+`@ComposeEffects` also generates a `BoundSet` record to hold the `Bound`s as one value, and no factory for it, so construct it from the two:
+
+```java
+      // One value to pass to code that builds programs from both sets
+      var bounds = new OrderEffectsSupport.BoundSet(EitherFBook.ORDERS, EitherFBook.NOTICES);
+
+      var price = bounds.orders().priceOf("LAMP", Function.identity());
+```
+
+The program then reads as the steps it takes. The `Function.identity()` continuation returns each instruction's natural result type directly:
+
+```java
+  // Cancels the order if the line costs more than the limit, and tells the customer why
+  static FreePath<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>, Boolean>
+      cancelAndTell(UUID orderId, String sku, BigDecimal limit) {
+    return Path.free(ORDERS.priceOf(sku, Function.identity()), ORDERS_AND_NOTICES)
+        .via(
+            price ->
+                price.compareTo(limit) <= 0
+                    ? Path.freePure(false, ORDERS_AND_NOTICES)
+                    : Path.free(ORDERS.cancel(orderId, Function.identity()), ORDERS_AND_NOTICES)
+                        .then(
+                            () ->
+                                Path.free(
+                                    NOTICES.send(
+                                        orderId,
+                                        "Cancelled: " + sku + " costs " + price,
+                                        Function.identity()),
+                                    ORDERS_AND_NOTICES))
+                        .map(_ -> true));
+  }
+
+```
+
+Nothing has run. `cancelAndTell` returns a description: price the item, and if it costs too much, cancel the order and send a notice.
 
 ## Interpreting Programs
 
@@ -14266,38 +14060,57 @@ Each interpreter is a *natural transformation*: a function that converts DSL ins
 actions in a target monad. Interpreters extend the generated abstract skeleton and apply the
 operation's continuation `op.k()` to the computed result:
 
-<!-- verify -->
 ```java
-public class IOConsoleInterpreter extends ConsoleOpInterpreter<IOKind.Witness> {
-  private final Scanner scanner = new Scanner(System.in);
+  // Runs each order instruction against a catalogue and a list of cancelled orders
+  static final class InMemoryOrders extends OrderOpInterpreter<IdKind.Witness> {
+    final List<UUID> cancelled = new ArrayList<>();
 
-  @Override
-  protected <A> Kind<IOKind.Witness, A> handleReadLine(ConsoleOp.ReadLine<A> op) {
-    return IOKindHelper.IO_OP.widen(
-        IO.delay(() -> op.k().apply(scanner.nextLine())));
+    @Override
+    protected <A> Kind<IdKind.Witness, A> handlePriceOf(OrderOp.PriceOf<A> op) {
+      return ID.widen(Id.of(op.k().apply(CATALOGUE.get(op.sku()))));
+    }
+
+    @Override
+    protected <A> Kind<IdKind.Witness, A> handleCancel(OrderOp.Cancel<A> op) {
+      cancelled.add(op.orderId());
+      return ID.widen(Id.of(op.k().apply(Unit.INSTANCE)));
+    }
   }
 
-  @Override
-  protected <A> Kind<IOKind.Witness, A> handlePrintLine(ConsoleOp.PrintLine<A> op) {
-    return IOKindHelper.IO_OP.widen(
-        IO.delay(() -> {
-          System.out.println(op.message());
-          return op.k().apply(Unit.INSTANCE);
-        }));
+  // Keeps each notice in an outbox instead of sending it
+  static final class Outbox extends NoticeOpInterpreter<IdKind.Witness> {
+    final List<String> sent = new ArrayList<>();
+
+    @Override
+    protected <A> Kind<IdKind.Witness, A> handleSend(NoticeOp.Send<A> op) {
+      sent.add(op.text());
+      return ID.widen(Id.of(op.k().apply(Unit.INSTANCE)));
+    }
   }
-}
+
 ```
 
-With `consoleInterp` an `IOConsoleInterpreter` and `dbInterp` its database counterpart, combine
-one interpreter for each algebra with `Interpreters.combine`, then fold the program with the
-result:
+These two run in memory: one prices from a catalogue and records each cancellation, the other keeps each notice in an outbox. Combine one interpreter for each algebra with `Interpreters.combine`, then fold the program with the result:
 
-<!-- verify -->
 ```java
-var interpreter = Interpreters.combine(consoleInterp, dbInterp);
-IO<String> result = IOKindHelper.IO_OP.narrow(
-    program.foldMap(interpreter, Instances.monad(io())));
+    InMemoryOrders orders = new InMemoryOrders();
+    Outbox outbox = new Outbox();
+
+    // One interpreter for the pair: each instruction goes to the one for its set
+    Natural<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>, IdKind.Witness> both =
+        Interpreters.combine(orders, outbox);
+
+    boolean cancelled =
+        ID.narrow(
+                cancelAndTell(ORDER, "LAMP", LIMIT).foldMap(both, Instances.monad(id())).runKind())
+            .value();
+    // true
+
+    List<String> notices = outbox.sent;
+    // [Cancelled: LAMP costs 40.00]
 ```
+
+A production interpreter extends the same generated class and targets `IO` or `VTask` in place of `Id`. The program does not change, which is what makes the in-memory pair a test of it with no mocking library.
 
 ~~~admonish note title="What foldMap Keeps"
 `foldMap` hands each instruction's whole value to the target monad: a `Writer`'s log, a `List`'s
@@ -14311,7 +14124,7 @@ you run it.
 
 ## Error Recovery
 
-`Free.HandleError` wraps sub-programs with recovery strategies:
+`Free.HandleError` wraps sub-programs with recovery strategies. It is a node of `Free`, which a `FreePath` gives with `toFree()`. Here `riskyOperation` is any `Free` program, over a console instruction set:
 
 <!-- verify -->
 ```java
@@ -14329,7 +14142,7 @@ When testing with an `Id` interpreter (which is not a `MonadError`), error recov
 
 ## Program Analysis
 
-`ProgramAnalyser` traverses the program tree without executing it:
+`ProgramAnalyser` traverses the program tree without executing it. Here `program` is any `Free` program:
 
 <!-- verify -->
 ```java
@@ -14607,7 +14420,7 @@ Internally both typed carriers are backed by one shared railway-aware retry impl
 Retry re-invokes the whole step. Wrapping a step with side effects that must happen at most once (a payment, an email, an inventory *commit*) risks performing them twice: an attempt can succeed remotely and still throw on the way back. Confine retry to idempotent steps (reads, validations, reservations that can safely be re-issued) and give everything else a single attempt. See [Combined Patterns](combined.md#path-native-resilience-per-step-protection) for a worked per-step example. A generated HTTP client knows which of its calls are idempotent, and [repeats only those](../spring/declarative_http_clients.md#retrying-what-is-safe-to-repeat).
 ~~~
 
-## RetryPolicy
+## RetryPolicy {#retrypolicy}
 
 `RetryPolicy` is an immutable configuration object that describes how to retry: how many times, how long to wait, and which failures are worth retrying.
 
@@ -14637,7 +14450,7 @@ RetryPolicy linear = RetryPolicy.linear(5, Duration.ofMillis(200));
 RetryPolicy none = RetryPolicy.noRetry();
 ```
 
-### Choosing a Backoff Strategy
+### Choosing a Backoff Strategy {#choosing-a-backoff-strategy}
 
 ```
     Fixed           Exponential        Exponential         Linear
@@ -14657,7 +14470,7 @@ RetryPolicy none = RetryPolicy.noRetry();
 | Exponential + Jitter | Multiple clients retrying the same service | Slightly less predictable |
 | Linear | Gentle ramp-up, moderate recovery times | Slower backoff than exponential |
 
-### Configuration
+### Configuration {#configuration}
 
 Policies are immutable. Configuration methods return new instances:
 
@@ -14668,7 +14481,7 @@ RetryPolicy policy = RetryPolicy.exponentialBackoff(5, Duration.ofMillis(100))
     .retryOn(IOException.class);             // Only retry I/O errors
 ```
 
-#### Custom Retry Predicates
+#### Custom Retry Predicates {#custom-retry-predicates}
 
 <!-- verify -->
 ```java
@@ -14906,7 +14719,7 @@ VTask<Data> robust = Retry.retryTask(
     });
 ```
 
-## Quick Reference
+## Quick Reference {#quick-reference}
 
 | Pattern | Code |
 |---------|------|
@@ -15866,7 +15679,7 @@ blocking call is not cut short.
 
 ~~~admonish tip title="See Also"
 - [Combined Patterns](combined.md) - using saga alongside retry and circuit breaker
-- [Resource Management](../effect/advanced_topics.md#resource-management) - bracket pattern for infrastructure cleanup
+- [Resource Management](../effect/path_io.md#resource-management) - bracket pattern for infrastructure cleanup
 ~~~
 
 ---
@@ -18630,7 +18443,7 @@ Integer result = countdown(1_000_000).run();  // completes without overflow
 
 ~~~admonish tip title="See Also"
 - [TrampolinePath](../monads/trampoline_monad.md) - Creation, usage, and conversion
-- [Advanced Topics: Stack-Safe Recursion](advanced_topics.md#stack-safe-recursion-with-trampolinepath) - Deep dive with fibonacci, mutual recursion, and integration patterns
+- [Advanced Paths: Stack-Safe Recursion](advanced_topics.md#stack-safe-recursion-with-trampolinepath) - Where trampolining sits among the advanced Paths
 - [Safe Recursion Stack archetype](../transformers/archetypes.md#the-safe-recursion-stack) - When to reach for `TrampolinePath` in enterprise applications
 ~~~
 
@@ -80549,7 +80362,7 @@ A `use` such as `connection -> orders(connection).concat(next)` instead keeps th
 - **Several finalisers run in the order they were attached.**
 - **After a recovered failure, the finaliser runs when the stream ends.** When a `recover` reads on after a failed `mapTask` task, the run goes on, and the finaliser waits for its end.
 - **A failing finaliser is reported as a failing release is**, as [When something fails](#when-something-fails) shows. When several fail, the others still run, the first one's exception is thrown, and each later one is suppressed onto it.
-- **A shared exception gathers every run's finaliser failure**, as it does [on a path](../effect/advanced_topics.md#the-bracket-pattern). `VStream.fail(e)` fails each run with the one `e`. Create it inside `defer`, as in `VStream.defer(() -> VStream.fail(new IOException("feed down")))`, to give each run its own.
+- **A shared exception gathers every run's finaliser failure**, as it does [on a path](../effect/path_io.md#when-the-release-throws). `VStream.fail(e)` fails each run with the one `e`. Create it inside `defer`, as in `VStream.defer(() -> VStream.fail(new IOException("feed down")))`, to give each run its own.
 
 `bracket` is built on `onFinalize`: its release is the finaliser of the stream that `use` gives.
 

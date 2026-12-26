@@ -1,3 +1,5 @@
+<!-- description: Reference for effect handlers in Higher-Kinded-J: define an instruction set with @EffectAlgebra, compose two with @ComposeEffects, write a program and run it with an interpreter. -->
+
 # Effect Handler Reference
 
 Algebraic-effect-style programming via Free monads and interpreters.
@@ -47,25 +49,46 @@ Each record carries a `Function` that transforms the operation's result, just li
 See the [terminology bridge](effect_handlers_intro.md#terminology-bridge-fp-concepts-in-java-terms) for more.
 ~~~
 
-<!-- verify -->
+The order service's instructions are one such set: price an item, and cancel an order.
+
 ```java
+/**
+ * The order service's instructions, held as data so that a program built from them can be inspected
+ * before an interpreter runs it. {@code @EffectAlgebra} generates the {@code Kind} encoding, the
+ * {@code Functor}, the interpreter base class and the {@code Free} constructors.
+ */
+@NullMarked
 @EffectAlgebra
-public sealed interface ConsoleOp<A>
-    permits ConsoleOp.ReadLine, ConsoleOp.PrintLine {
+public sealed interface OrderOp<A> permits OrderOp.PriceOf, OrderOp.Cancel {
 
-  <B> ConsoleOp<B> mapK(Function<? super A, ? extends B> f);
+  /** Maps a function over the result type. */
+  <B> OrderOp<B> mapK(Function<? super A, ? extends B> f);
 
-  record ReadLine<A>(Function<String, A> k) implements ConsoleOp<A> {
+  /**
+   * Looks up the price of a SKU.
+   *
+   * @param sku the SKU to price
+   * @param k continuation from the price to {@code A}
+   * @param <A> the result type
+   */
+  record PriceOf<A>(String sku, Function<BigDecimal, A> k) implements OrderOp<A> {
     @Override
-    public <B> ConsoleOp<B> mapK(Function<? super A, ? extends B> f) {
-      return new ReadLine<>(k.andThen(f));
+    public <B> OrderOp<B> mapK(Function<? super A, ? extends B> f) {
+      return new PriceOf<>(sku, k.andThen(f));
     }
   }
 
-  record PrintLine<A>(String message, Function<Unit, A> k) implements ConsoleOp<A> {
+  /**
+   * Cancels an order.
+   *
+   * @param orderId the order to cancel
+   * @param k continuation from {@link Unit} to {@code A}
+   * @param <A> the result type
+   */
+  record Cancel<A>(UUID orderId, Function<Unit, A> k) implements OrderOp<A> {
     @Override
-    public <B> ConsoleOp<B> mapK(Function<? super A, ? extends B> f) {
-      return new PrintLine<>(message, k.andThen(f));
+    public <B> OrderOp<B> mapK(Function<? super A, ? extends B> f) {
+      return new Cancel<>(orderId, k.andThen(f));
     }
   }
 }
@@ -81,35 +104,47 @@ The `@EffectAlgebra` processor generates:
 
 | Generated Class | Purpose |
 |---|---|
-| `ConsoleOpKind` | HKT marker + Witness |
-| `ConsoleOpKindHelper` | widen/narrow conversions |
-| `ConsoleOpFunctor` | Functor instance (delegates to `mapK`) |
-| `ConsoleOpOps` | Smart constructors + `Bound` class |
-| `ConsoleOpInterpreter` | Abstract interpreter skeleton |
+| `OrderOpKind` | HKT marker + Witness |
+| `OrderOpKindHelper` | widen/narrow conversions |
+| `OrderOpFunctor` | Functor instance (delegates to `mapK`) |
+| `OrderOpOps` | Smart constructors + `Bound` class |
+| `OrderOpInterpreter` | Abstract interpreter skeleton |
 
 The interpreter dispatches with a pattern `switch`, which javac accepts from Java 21, so `@EffectAlgebra` refuses an algebra compiled at Java 17 to 20, and `@ComposeEffects` a field naming one. Compile at release 25 or later, as [Manual Setup](../tooling/manual_setup.md#maven-manual-setup) sets it.
 
 ## Composing Effects
 
-For programs using multiple effects, `@ComposeEffects` generates composition infrastructure —
-inject instances, a composed functor, and a `BoundSet`:
+For programs using more than one set, `@ComposeEffects` generates the plumbing: an `Inject` for each set, a composed functor and a `BoundSet`.
 
-<!-- verify -->
+The service has a second set, `NoticeOp`, with one instruction that sends a customer a notice. `OrderEffects` names the two:
+
 ```java
+/**
+ * The order service's two instruction sets as one. {@code @ComposeEffects} generates {@code
+ * OrderEffectsSupport}, with an {@code Inject} for each set, the pair's {@code Functor} and a
+ * {@code BoundSet} to hold each set's constructors.
+ */
+@NullMarked
 @ComposeEffects
-public record AppEffects(
-    Class<ConsoleOp<?>> console,
-    Class<DbOp<?>> db) {}
+public record OrderEffects(Class<OrderOp<?>> orders, Class<NoticeOp<?>> notices) {}
 ```
 
 Each field must be a `Class<XOp<?>>` naming an `@EffectAlgebra`. That is what lets the generated
-`AppEffectsSupport` spell the composed witness, so its factories carry it:
+`OrderEffectsSupport` spell the composed witness, so its factories carry it. The generated
+`injectOrders()` and `injectNotices()` return the same `Inject`s as these two, written by hand:
 
-<!-- verify -->
 ```java
-Inject<ConsoleOpKind.Witness,
-        EitherFKind.Witness<ConsoleOpKind.Witness, DbOpKind.Witness>>
-    injectConsole = AppEffectsSupport.injectConsole();
+  // What OrderEffectsSupport's two Injects are: orders go on the left, notices on the right
+  @SuppressWarnings("migration-nudge") // shows what @ComposeEffects generates
+  static final Inject<
+          OrderOpKind.Witness, EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      INTO_ORDERS = InjectInstances.injectLeft();
+
+  @SuppressWarnings("migration-nudge") // shows what @ComposeEffects generates
+  static final Inject<
+          NoticeOpKind.Witness, EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      INTO_NOTICES = InjectInstances.injectRight();
+
 ```
 
 The composition fixes the witness, so `BoundSet` takes no type parameter and each of its
@@ -117,24 +152,56 @@ components is that algebra's `Bound` at the composed type.
 
 ## Writing Programs
 
-Programs use `Bound` instances from the `BoundSet`. `@ComposeEffects` generates the `BoundSet`
-record but no factory for it, so build one from the generated `inject` methods, the composed
-functor and each algebra's `boundTo`. The `Function.identity()` continuation returns the natural
-result type directly:
+A program is built from each set's generated constructors, bound to its side of the pair. Build each `Bound` from the generated `inject` method, the composed functor and the algebra's `boundTo`:
 
-<!-- verify -->
 ```java
-var functor = AppEffectsSupport.functor(ConsoleOpFunctor.instance(), DbOpFunctor.instance());
-var bounds = new AppEffectsSupport.BoundSet(
-    ConsoleOpOps.boundTo(AppEffectsSupport.injectConsole(), functor),
-    DbOpOps.boundTo(AppEffectsSupport.injectDb(), functor));
-var console = bounds.console();
-var db = bounds.db();
+  // The pair's Functor maps an instruction from either set
+  static final EitherFFunctor<OrderOpKind.Witness, NoticeOpKind.Witness> ORDERS_AND_NOTICES =
+      OrderEffectsSupport.functor(OrderOpFunctor.instance(), NoticeOpFunctor.instance());
 
-Free<EitherFKind.Witness<ConsoleOpKind.Witness, DbOpKind.Witness>, String> program =
-    console.readLine(Function.identity())
-        .flatMap(name -> db.save(name, Function.identity()));
+  // Each set's generated constructors, bound to its side of the pair
+  static final OrderOpOps.Bound<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      ORDERS = OrderOpOps.boundTo(OrderEffectsSupport.injectOrders(), ORDERS_AND_NOTICES);
+  static final NoticeOpOps.Bound<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>>
+      NOTICES = NoticeOpOps.boundTo(OrderEffectsSupport.injectNotices(), ORDERS_AND_NOTICES);
+
 ```
+
+`@ComposeEffects` also generates a `BoundSet` record to hold the `Bound`s as one value, and no factory for it, so construct it from the two:
+
+```java
+      // One value to pass to code that builds programs from both sets
+      var bounds = new OrderEffectsSupport.BoundSet(EitherFBook.ORDERS, EitherFBook.NOTICES);
+
+      var price = bounds.orders().priceOf("LAMP", Function.identity());
+```
+
+The program then reads as the steps it takes. The `Function.identity()` continuation returns each instruction's natural result type directly:
+
+```java
+  // Cancels the order if the line costs more than the limit, and tells the customer why
+  static FreePath<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>, Boolean>
+      cancelAndTell(UUID orderId, String sku, BigDecimal limit) {
+    return Path.free(ORDERS.priceOf(sku, Function.identity()), ORDERS_AND_NOTICES)
+        .via(
+            price ->
+                price.compareTo(limit) <= 0
+                    ? Path.freePure(false, ORDERS_AND_NOTICES)
+                    : Path.free(ORDERS.cancel(orderId, Function.identity()), ORDERS_AND_NOTICES)
+                        .then(
+                            () ->
+                                Path.free(
+                                    NOTICES.send(
+                                        orderId,
+                                        "Cancelled: " + sku + " costs " + price,
+                                        Function.identity()),
+                                    ORDERS_AND_NOTICES))
+                        .map(_ -> true));
+  }
+
+```
+
+Nothing has run. `cancelAndTell` returns a description: price the item, and if it costs too much, cancel the order and send a notice.
 
 ## Interpreting Programs
 
@@ -142,38 +209,57 @@ Each interpreter is a *natural transformation*: a function that converts DSL ins
 actions in a target monad. Interpreters extend the generated abstract skeleton and apply the
 operation's continuation `op.k()` to the computed result:
 
-<!-- verify -->
 ```java
-public class IOConsoleInterpreter extends ConsoleOpInterpreter<IOKind.Witness> {
-  private final Scanner scanner = new Scanner(System.in);
+  // Runs each order instruction against a catalogue and a list of cancelled orders
+  static final class InMemoryOrders extends OrderOpInterpreter<IdKind.Witness> {
+    final List<UUID> cancelled = new ArrayList<>();
 
-  @Override
-  protected <A> Kind<IOKind.Witness, A> handleReadLine(ConsoleOp.ReadLine<A> op) {
-    return IOKindHelper.IO_OP.widen(
-        IO.delay(() -> op.k().apply(scanner.nextLine())));
+    @Override
+    protected <A> Kind<IdKind.Witness, A> handlePriceOf(OrderOp.PriceOf<A> op) {
+      return ID.widen(Id.of(op.k().apply(CATALOGUE.get(op.sku()))));
+    }
+
+    @Override
+    protected <A> Kind<IdKind.Witness, A> handleCancel(OrderOp.Cancel<A> op) {
+      cancelled.add(op.orderId());
+      return ID.widen(Id.of(op.k().apply(Unit.INSTANCE)));
+    }
   }
 
-  @Override
-  protected <A> Kind<IOKind.Witness, A> handlePrintLine(ConsoleOp.PrintLine<A> op) {
-    return IOKindHelper.IO_OP.widen(
-        IO.delay(() -> {
-          System.out.println(op.message());
-          return op.k().apply(Unit.INSTANCE);
-        }));
+  // Keeps each notice in an outbox instead of sending it
+  static final class Outbox extends NoticeOpInterpreter<IdKind.Witness> {
+    final List<String> sent = new ArrayList<>();
+
+    @Override
+    protected <A> Kind<IdKind.Witness, A> handleSend(NoticeOp.Send<A> op) {
+      sent.add(op.text());
+      return ID.widen(Id.of(op.k().apply(Unit.INSTANCE)));
+    }
   }
-}
+
 ```
 
-With `consoleInterp` an `IOConsoleInterpreter` and `dbInterp` its database counterpart, combine
-one interpreter for each algebra with `Interpreters.combine`, then fold the program with the
-result:
+These two run in memory: one prices from a catalogue and records each cancellation, the other keeps each notice in an outbox. Combine one interpreter for each algebra with `Interpreters.combine`, then fold the program with the result:
 
-<!-- verify -->
 ```java
-var interpreter = Interpreters.combine(consoleInterp, dbInterp);
-IO<String> result = IOKindHelper.IO_OP.narrow(
-    program.foldMap(interpreter, Instances.monad(io())));
+    InMemoryOrders orders = new InMemoryOrders();
+    Outbox outbox = new Outbox();
+
+    // One interpreter for the pair: each instruction goes to the one for its set
+    Natural<EitherFKind.Witness<OrderOpKind.Witness, NoticeOpKind.Witness>, IdKind.Witness> both =
+        Interpreters.combine(orders, outbox);
+
+    boolean cancelled =
+        ID.narrow(
+                cancelAndTell(ORDER, "LAMP", LIMIT).foldMap(both, Instances.monad(id())).runKind())
+            .value();
+    // true
+
+    List<String> notices = outbox.sent;
+    // [Cancelled: LAMP costs 40.00]
 ```
+
+A production interpreter extends the same generated class and targets `IO` or `VTask` in place of `Id`. The program does not change, which is what makes the in-memory pair a test of it with no mocking library.
 
 ~~~admonish note title="What foldMap Keeps"
 `foldMap` hands each instruction's whole value to the target monad: a `Writer`'s log, a `List`'s
@@ -187,7 +273,7 @@ you run it.
 
 ## Error Recovery
 
-`Free.HandleError` wraps sub-programs with recovery strategies:
+`Free.HandleError` wraps sub-programs with recovery strategies. It is a node of `Free`, which a `FreePath` gives with `toFree()`. Here `riskyOperation` is any `Free` program, over a console instruction set:
 
 <!-- verify -->
 ```java
@@ -205,7 +291,7 @@ When testing with an `Id` interpreter (which is not a `MonadError`), error recov
 
 ## Program Analysis
 
-`ProgramAnalyser` traverses the program tree without executing it:
+`ProgramAnalyser` traverses the program tree without executing it. Here `program` is any `Free` program:
 
 <!-- verify -->
 ```java

@@ -1,3 +1,5 @@
+<!-- description: Read shared configuration, carry state from step to step, and keep a log beside a result in Java with ReaderPath, WithStatePath and WriterPath. -->
+
 # Reader, State and Writer Paths
 
 > *"We are surrounded by huge institutions we can never penetrate... They've
@@ -48,6 +50,30 @@ Think of it as **implicit parameter passing**. Instead of threading a
 `Config` or `DatabaseConnection` through every method signature, you
 describe computations that *assume* the environment exists, then provide
 it once at the edge of your system.
+
+### In use: a quote under two configurations {#readerpath-in-use}
+
+The order service prices an order from a `PricingConfig`: the VAT rate, the delivery charge and the order value from which delivery is free. A quote gives the usual price and the members' price, and for a member delivery is always free. It reads the same configuration twice, once as it is and once changed for one reader alone:
+
+```java
+  // The configuration a member sees: the same, with delivery free on every order
+  static PricingConfig forMembers(PricingConfig config) {
+    return new PricingConfig(config.vatRate(), config.deliveryCharge(), BigDecimal.ZERO);
+  }
+
+  static ReaderPath<PricingConfig, String> quote(Order order) {
+    ReaderPath<PricingConfig, BigDecimal> usual = Path.reader(toPay(order));
+    ReaderPath<PricingConfig, BigDecimal> members = usual.local(ReaderBook::forMembers);
+    return usual.zipWith(members, (pay, memberPays) -> pay + ", or " + memberPays + " for members");
+  }
+
+```
+
+```java
+    String quoted = quote(LAMP_ORDER).run(STANDARD);
+```
+
+`quoted` is `"53.94, or 48.00 for members"`. `toPay` is the order's total as a `Reader`. The configuration is passed once, at `run`, and no pricing step takes it as a parameter. [On a `ReaderPath`](../monads/reader_monad.md#on-a-readerpath), on the Reader page, builds this example up from the type.
 
 ### Why Reader?
 
@@ -240,6 +266,28 @@ current state, produce a value, and update the state for subsequent steps.
 Unlike mutable state, `WithStatePath` keeps everything pure: the "mutation"
 is actually a transformation that produces new state values.
 
+### In use: a basket checked line by line {#withstatepath-in-use}
+
+At checkout the order service adds each line to the basket only while the total stays within a limit. Each line is handed the basket the line before it left, which is state carried from step to step with no mutable variable:
+
+```java
+  // zipWith runs the second path on the basket the first one left
+  static WithStatePath<Basket, String> checkout(List<LineItem> lines) {
+    return Path.state(addAll(lines))
+        .zipWith(
+            WithStatePath.inspect(Basket::total),
+            (refused, total) ->
+                refused.isEmpty() ? "pay " + total : "pay " + total + ", refused " + refused);
+  }
+
+```
+
+```java
+    String receipt = checkout(List.of(LAMP, SOFA, BULBS)).evalState(Basket.EMPTY);
+```
+
+`receipt` is `"pay 50.00, refused [SOFA]"`. The sofa would take the basket over 100.00, so `addAll` refuses it, and the bulbs still go in. [On a `WithStatePath`](../monads/state_monad.md#on-a-withstatepath), on the State page, builds this example up from the type.
+
 ### Why State?
 
 Consider tracking statistics through a pipeline:
@@ -353,6 +401,29 @@ Counter finalState = computation.execState(initial);
 produces both a value and accumulated output. The output (type `W`) is
 combined using a `Monoid`, allowing automatic aggregation of logs, metrics,
 or any combinable data.
+
+### In use: an order fulfilled, with its audit trail {#writerpath-in-use}
+
+Fulfilling an order takes several steps, and the service keeps a line for the audit trail at each. A `WriterPath` carries the lines beside the result and joins them itself. `pay` and `ship` each return a `Writer` holding the order and one audit entry. `emailCustomer` has only an entry to add, so its `Writer` holds `Unit`, and the last `map` puts the shipped order back as the result. `AUDIT` is the `Monoid` that joins the entries:
+
+```java
+  // A WriterPath holds the Monoid, so via is given only the next step
+  static WriterPath<List<AuditEntry>, Order> fulfilOnPath(Order order) {
+    return Path.writer(pay(order), AUDIT)
+        .via(paid -> Path.writer(ship(paid), AUDIT))
+        .via(shipped -> Path.writer(emailCustomer(shipped), AUDIT).map(_ -> shipped));
+  }
+
+```
+
+```java
+    WriterPath<List<AuditEntry>, Order> onPath = fulfilOnPath(NEW_ORDER);
+
+    boolean sameAsWriter = onPath.run().equals(fulfil(NEW_ORDER));
+    // true
+```
+
+`fulfil` is the same three steps chained on a plain `Writer`, whose log reads `[paid, shipped, customer emailed]`, and the path gives the same `Writer`. `run()` gives that `Writer`, `value()` the result and `written()` the log. [On a `WriterPath`](../monads/writer_monad.md#on-a-writerpath), on the Writer page, builds this example up from the type.
 
 ### Why Writer?
 
