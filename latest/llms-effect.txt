@@ -587,7 +587,7 @@ You are never locked in. `MaybePath`, `EitherPath` and `TryPath` each hand back 
     // 4.99
 ```
 
-`recover` and `getOrElse` both supply a fallback, and differ in what they return. `recover` gives a Path, for a method that goes on chaining or returns the Path to its caller. `getOrElse` gives the value, and the railway ends there.
+`recover` and `getOrElse` both supply a fallback, and differ in what they return. `recover` gives a Path, for a method that goes on chaining or returns the Path to its caller. `getOrElse` gives the value, and the railway ends there. `getOrElseGet` takes a supplier, for a fallback that costs something to make.
 
 Those three Paths run each step as its line is reached, so the result is ready when you ask. `IOPath`, `VTaskPath` and `VResultPath` only describe their steps, and wait to be run. On `IOPath` and `VTaskPath`, `run()` hands back the `IO` or `VTask` without running it; `unsafeRun()` runs it and may throw; `runSafe()` runs it and holds a throw as a `Failure`:
 
@@ -1226,7 +1226,7 @@ A request arrives with a blank SKU in the second of its two lines, an email addr
 | `Path.validNel`, `Path.invalidNel`, `Path.valid`, `Path.invalid`, `Path.validated` | make a `ValidationPath` from a value, an error or a `Validated` | [Creation](#creation) |
 | `map`, `via` | change the value, chain a step that needs it | [Core operations](#core-operations) |
 | `zipWithAccum`, `zipWith3Accum`, `zipWith`, `zipWith3` | join independent checks, keeping every error or the first | [Error accumulation](#error-accumulation-the-point-of-it-all) |
-| `Path.fields()`, `Path.accumulate()` | join any number of checks, keeping every error | [Open-arity assembly](#open-arity-assembly-fields-and-accumulate) |
+| `Path.fields()`, `Path.accumulate()` | join up to sixteen checks, keeping every error | [Open-arity assembly](#open-arity-assembly-fields-and-accumulate) |
 | `PathOps.traverseValidated` | run one check on every element of a list, keeping every error | [Locating a line](#locating-a-line) |
 | `andAlso` | run a second rule on the same value | [Combining validations](#combining-validations) |
 | `run`, `fold`, `toEitherPath` | take the result out, or move it to another railway | [Extraction](#extraction) |
@@ -2643,7 +2643,7 @@ See [Benchmarks & Performance](../benchmarks.md) for full details, comparison be
 - [Shared State](../monads/vtask_shared_state.md) - `Ref`, `Promise` and `memoize()` for state that tasks share
 - [IOPath](path_io.md) - The synchronous effect path, run on the calling thread
 - [Composition Patterns](composition.md) - More composition techniques applicable to all Path types
-- [Cookbook](patterns.md) - Resilience and resource patterns
+- [Resilience Patterns](../resilience/ch_intro.md) - Retry, circuit breaker, bulkhead and saga
 ~~~
 
 ---
@@ -4215,7 +4215,7 @@ The choice is not final. `MaybePath` converts to `EitherPath` when a caller star
 ~~~admonish tip title="See Also"
 - [Composition Patterns](composition.md) - Combining and sequencing Path operations
 - [Type Conversions](conversions.md) - Converting between Path types
-- [Cookbook](patterns.md) - Common usage patterns
+- [Cookbook](patterns.md) - Recipes for a service that already returns Paths
 ~~~
 
 ---
@@ -7322,7 +7322,7 @@ Each of these is taught on the page of the Path it belongs to:
 | Change the error at a boundary | `mapError` | [EitherPath](path_either.md#in-use) |
 | Try one source after another | `recoverWith` | this page |
 | Collect every error | `zipWithAccum`, `Path.fields()` | [ValidationPath](path_validation.md) |
-| Add what the step was doing to the error | `mapError` | [EitherPath](path_either.md#error-handling) |
+| Add what the step was doing to the error | `mapError` | [Error enrichment](patterns.md#error-enrichment) |
 
 The fallback chain is the one that joins steps. The order service asks one courier, then another, and charges the standard rate if neither answers:
 
@@ -7353,7 +7353,7 @@ Each `recoverWith` runs only if everything before it failed, and the first succe
 
 A chain holds one kind of Path, so a step of another kind is converted first: `toEitherPath` names the error for a `MaybePath`'s nothing or a `TryPath`'s exception. [Type Conversions](conversions.md) lists every conversion, and says which of them run a deferred Path at the call.
 
-## Common Mistakes
+## Common mistakes {#common-mistakes}
 
 ### Mistake 1: _Side Effects in `map`_ {#mistake-2-side-effects-in-map}
 
@@ -7461,368 +7461,482 @@ javac accepts this too, and `var` hides the type it gave: an `EitherPath` holdin
 
 # Coming from `try`/`catch`, `Optional` and `CompletableFuture`
 
-You have imperative Java code that works. You want to make it more composable, more testable, and more explicit about failure modes. This page gives pattern-by-pattern translations from common imperative idioms to their Effect Path equivalents.
+_Find the Java you have, see the same method on a Path, and read what you gain._
 
-Each recipe shows the imperative code you have today, the Effect Path code you could write instead, and a one-sentence explanation of what you gain.
+## Which recipe do I need? {#quick-reference-which-recipe-do-i-need}
 
-~~~admonish info title="What You'll Learn"
-- How to translate `try/catch` blocks into `TryPath`
-- How to replace `Optional` chains with `MaybePath`
-- How to eliminate nested null checks with `MaybePath`
-- How to flatten `CompletableFuture` nesting with `CompletableFuturePath`
-- How to convert manual error accumulation into `ValidationPath`
-- How to simplify deeply nested record updates with `FocusPath` and lenses
-~~~
-
----
-
-## Recipe 1: try/catch to TryPath
-
-**The problem:** exception handling mixed into business logic, with `catch` blocks that obscure the recovery strategy.
-
-### Before
-
-<!-- verify -->
-```java
-String result;
-try {
-    String raw = readFile(path);
-    result = transform(raw);
-} catch (IOException e) {
-    log.warn("File read failed, using default", e);
-    result = DEFAULT_VALUE;
-}
-```
-
-### After
-
-<!-- verify -->
-```java
-String result = Path.tryPath(Try.attempt(() -> readFile(path)))
-    .map(this::transform)
-    .recover(e -> {
-        log.warn("File read failed, using default", e);
-        return DEFAULT_VALUE;
-    })
-    .getOrElse(DEFAULT_VALUE);
-```
-
-~~~admonish note title="Checked exceptions need `Try.attempt`"
-`Path.tryOf` takes a plain `Supplier`, so a call that throws a *checked* exception - which is most of what a `try/catch` exists for - cannot be passed to it directly. [`Try.attempt(CheckedSupplier)`](../monads/try_monad.md) declares `throws X` on the lambda and captures whatever it throws, and `Path.tryPath` lifts the result into the path.
-~~~
-
-**What you gain:** the happy path reads top-to-bottom without interruption. Recovery logic is clearly separated from business logic. The `TryPath` chain is composable; you can insert additional `map` or `via` steps without restructuring the error handling.
-
----
-
-## Recipe 2: Optional Chains to MaybePath
-
-**The problem:** `Optional.flatMap` chains that grow unwieldy, particularly when each step needs its own error handling or fallback logic.
-
-### Before
-
-<!-- verify -->
-```java
-String city = findUser(id)
-    .flatMap(user -> findAddress(user))
-    .map(Address::city)
-    .orElse("Unknown");
-```
-
-### After
-
-<!-- verify -->
-```java
-String city = Path.maybe(findUser(id))
-    .via(user -> Path.maybe(findAddress(user)))
-    .map(Address::city)
-    .run()
-    .orElse("Unknown");
-```
-
-**What you gain:** at first glance the two look similar, and for simple chains they are. The difference appears when the chain grows. `MaybePath` shares the same `via`, `map`, `peek`, and `recover` vocabulary as every other Path type. If you later need to switch from "absent" to "typed error", changing `Path.maybe(...)` to `Path.right(...)` and adding `.toEitherPath(...)` is a one-line change, not a rewrite.
-
-### When the chain needs a typed error
-
-<!-- verify -->
-```java
-// Seamless transition from MaybePath to EitherPath
-Either<AppError, String> city =
-    Path.maybe(findUser(id))
-        .<AppError>toEitherPath(new AppError.UserNotFound(id))
-        .via(user -> Path.maybe(findAddress(user))
-            .<AppError>toEitherPath(new AppError.NoAddress(user.id())))
-        .map(Address::city)
-        .run();
-```
-
-With `Optional`, this transition requires restructuring the entire chain.
-
----
-
-## Recipe 3: Nested Null Checks to MaybePath
-
-**The problem:** defensive null checking that creates deeply nested `if` blocks, obscuring the actual data access path.
-
-### Before
-
-<!-- verify -->
-```java
-String postcode = null;
-Order order = findOrder(id);
-if (order != null) {
-    Customer customer = order.customer();
-    if (customer != null) {
-        Address address = customer.shippingAddress();
-        if (address != null) {
-            postcode = address.postcode();
-        }
-    }
-}
-String city = postcode != null ? postcode : "N/A";
-```
-
-### After
-
-<!-- verify -->
-```java
-String postcode = Path.maybe(findOrder(id))
-    .map(Order::customer)
-    .map(Customer::shippingAddress)
-    .map(Address::postcode)
-    .run()
-    .orElse("N/A");
-```
-
-**What you gain:** the nested `if` pyramid collapses into a flat chain. If any step returns `null`, `MaybePath` short-circuits to `Nothing` and the remaining `map` calls are skipped.
-
-~~~admonish note title="When Intermediate Nulls Are Expected"
-`MaybePath.map` propagates `null` return values as `Nothing`. If `order.customer()` returns `null`, the chain stops. You do not need explicit null checks at each step.
-
-If the *initial* value might be `null`, use `Path.maybe(value)` which wraps `null` as `Nothing` and non-null as `Just`.
-~~~
-
----
-
-## Recipe 4: CompletableFuture Nesting to CompletableFuturePath
-
-**The problem:** `CompletableFuture` chains with `thenCompose` and `thenApply` that become difficult to read, particularly when error handling is involved.
-
-### Before
-
-<!-- verify -->
-```java
-CompletableFuture<OrderConfirmation> result =
-    userService.findUser(userId)
-        .thenCompose(user ->
-            inventoryService.checkStock(user.cartItems())
-                .thenCompose(stock ->
-                    paymentService.charge(user, stock.total())
-                        .thenApply(receipt ->
-                            new OrderConfirmation(user, stock, receipt))));
-```
-
-Error handling requires a separate `exceptionally` or `handle` call, often chained awkwardly at the end.
-
-### After
-
-<!-- verify -->
-```java
-CompletableFuturePath<OrderConfirmation> result =
-    CompletableFuturePath.fromFuture(userService.findUser(userId))
-        .via(user -> CompletableFuturePath.fromFuture(
-            inventoryService.checkStock(user.cartItems()))
-            .via(stock -> CompletableFuturePath.fromFuture(
-                paymentService.charge(user, stock.total()))
-                .map(receipt -> new OrderConfirmation(user, stock, receipt))))
-        .recover(ex -> OrderConfirmation.failed(ex.getMessage()));
-```
-
-**What you gain:** `recover` integrates directly into the chain instead of dangling at the end. `peek` lets you add logging at any step. And if you need to convert the result to a synchronous `EitherPath`, `.toEitherPath()` is one call away.
-
-### Alternative: parallel independent fetches
-
-When fetches are independent, use `parZipWith` instead of nested `via`:
-
-<!-- verify -->
-```java
-CompletableFuturePath<Dashboard> dashboard =
-    CompletableFuturePath.fromFuture(fetchMetrics())
-        .parZipWith(
-            CompletableFuturePath.fromFuture(fetchAlerts()),
-            Dashboard::new);
-```
-
-Both fetches run concurrently; the result is available when both complete.
-
----
-
-## Recipe 5: Accumulating Validation Errors to ValidationPath
-
-**The problem:** you need to report *all* validation failures at once, not just the first. Manual error accumulation is error-prone and mixes validation logic with error collection.
-
-### Before
-
-<!-- verify -->
-```java
-ResponseEntity<?> register(String name, String email, int age) {
-    List<String> errors = new ArrayList<>();
-
-    if (name == null || name.length() < 2) {
-        errors.add("Name must be at least 2 characters");
-    }
-    if (email == null || !email.contains("@")) {
-        errors.add("Invalid email format");
-    }
-    if (age < 0 || age > 150) {
-        errors.add("Age must be between 0 and 150");
-    }
-
-    if (!errors.isEmpty()) {
-        return ResponseEntity.badRequest().body(errors);
-    }
-    // proceed with validated data (but the types don't prove it's valid)
-    Registration reg = new Registration(name, email, age);
-    return ResponseEntity.ok(reg);
-}
-```
-
-### After
-
-<!-- verify -->
-```java
-static final Semigroup<List<String>> errors = Semigroups.list();
-
-ValidationPath<List<String>, String> checkName(String name) {
-    return name != null && name.length() >= 2
-        ? Path.valid(name, errors)
-        : Path.invalid(List.of("Name must be at least 2 characters"), errors);
-}
-
-ValidationPath<List<String>, String> checkEmail(String email) {
-    return email != null && email.contains("@")
-        ? Path.valid(email, errors)
-        : Path.invalid(List.of("Invalid email format"), errors);
-}
-
-ValidationPath<List<String>, Integer> checkAge(int age) {
-    return age >= 0 && age <= 150
-        ? Path.valid(age, errors)
-        : Path.invalid(List.of("Age must be between 0 and 150"), errors);
-}
-
-// All three run; errors accumulate
-ValidationPath<List<String>, Registration> result =
-    checkName(name)
-        .zipWith3Accum(
-            checkEmail(email),
-            checkAge(age),
-            Registration::new);
-```
-
-**What you gain:** each validator is independent, reusable, and testable. `zipWith3Accum` runs all three and accumulates every error, not just the first. The result is either a valid `Registration` or a complete list of all failures. The types prove that if you have a `Registration`, it passed all validations.
-
-### Switching to short-circuit after validation
-
-Once validation passes, switch to `EitherPath` for sequential processing:
-
-<!-- verify -->
-```java
-EitherPath<List<String>, Confirmation> pipeline =
-    result
-        .toEitherPath()
-        .via(reg -> processRegistration(reg));
-```
-
----
-
-## Recipe 6: Deeply Nested Record Updates to FocusPath
-
-**The problem:** updating a field buried three levels deep in immutable records requires manually reconstructing every intermediate record.
-
-### Before
-
-<!-- verify -->
-```java
-// Update the postcode of the shipping address of an order
-Order updatePostcode(Order order, String newPostcode) {
-    Address oldAddress = order.customer().shippingAddress();
-    Address newAddress = new Address(
-        oldAddress.street(),
-        oldAddress.city(),
-        newPostcode,
-        oldAddress.country()
-    );
-    Customer newCustomer = new Customer(
-        order.customer().id(),
-        order.customer().name(),
-        newAddress
-    );
-    return new Order(
-        order.id(),
-        newCustomer,
-        order.items(),
-        order.status()
-    );
-}
-```
-
-Every intermediate record must be reconstructed. Adding a field to any record means updating every reconstruction site.
-
-### After
-
-<!-- verify -->
-```java
-// With generated lenses (via @GenerateLenses annotation)
-Order updatePostcode(Order order, String newPostcode) {
-    return OrderLenses.customer()
-        .andThen(CustomerLenses.shippingAddress())
-        .andThen(AddressLenses.postcode())
-        .set(newPostcode, order);
-}
-```
-
-**What you gain:** the lens composition describes the *path* to the field; the library handles the reconstruction. When you add a field to `Address`, this code needs no change. The lens is type-safe; the compiler rejects mismatched types.
-
-### Combining with Effect Path
-
-When the update is part of an effectful pipeline, `focus()` integrates lenses directly:
-
-<!-- verify -->
-```java
-var postcodeLens = OrderLenses.customer()
-    .andThen(CustomerLenses.shippingAddress())
-    .andThen(AddressLenses.postcode());
-
-EitherPath<AppError, Order> result =
-    Path.<AppError, Order>right(order)
-        .via(currentOrder -> {
-            String postcode = postcodeLens.get(currentOrder);
-            return validatePostcodeE(postcode)
-                .map(valid -> postcodeLens.set(valid, currentOrder));
-        });
-```
-
-The lens extracts and updates the postcode within the same `via` block, so the update always applies to the current order in the pipeline, not a stale outer reference.
-
----
-
-## Quick Reference: Which Recipe Do I Need?
-
-| I have this... | I want this... | Recipe |
+| You have | You want | Recipe |
 |----------------|---------------|--------|
-| `try/catch` block | Composable error handling | [Recipe 1: TryPath](#recipe-1-trycatch-to-trypath) |
-| `Optional.flatMap` chain | Uniform composition vocabulary | [Recipe 2: MaybePath](#recipe-2-optional-chains-to-maybepath) |
-| Nested `if (x != null)` | Flat, null-safe chain | [Recipe 3: MaybePath](#recipe-3-nested-null-checks-to-maybepath) |
-| `CompletableFuture.thenCompose` nesting | Readable async composition | [Recipe 4: CompletableFuturePath](#recipe-4-completablefuture-nesting-to-completablefuturepath) |
-| Manual `List<String> errors` | Automatic error accumulation | [Recipe 5: ValidationPath](#recipe-5-accumulating-validation-errors-to-validationpath) |
-| Manual record reconstruction | Lens-based deep updates | [Recipe 6: FocusPath](#recipe-6-deeply-nested-record-updates-to-focuspath) |
+| A `try`/`catch` block | The failure as a value, and the fallback beside the call | [Recipe 1: TryPath](#recipe-1-trycatch-to-trypath) |
+| An `Optional.flatMap` chain | The same chain, ready to say why nothing was found | [Recipe 2: MaybePath](#recipe-2-optional-chains-to-maybepath) |
+| Nested `if (x != null)` | One flat chain | [Recipe 3: MaybePath](#recipe-3-nested-null-checks-to-maybepath) |
+| Nested `CompletableFuture.thenCompose` | The same chain, and a `recover` that is given the real exception | [Recipe 4: CompletableFuturePath](#recipe-4-completablefuture-nesting-to-completablefuturepath) |
+| A `List<String> errors` filled by hand | Every error collected for you | [Recipe 5: ValidationPath](#recipe-5-accumulating-validation-errors-to-validationpath) |
+| A record rebuilt to change one field | The field named, and the rebuilding done for you | [Recipe 6: FocusPath](#recipe-6-deeply-nested-record-updates-to-focuspath) |
+
+~~~admonish example title="See Example Code"
+**The code on this page is [MigrationBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/migration/MigrationBook.java) and its [MigrationBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/migration/MigrationBookTest.java).** The test runs every Before and After on the same inputs, and checks that they give the same answers.
+~~~
+
+Each recipe is one job from an order service, written both ways. The Afters use these imports:
+
+<!-- verify -->
+```java
+import org.higherkindedj.hkt.effect.CompletableFuturePath;
+import org.higherkindedj.hkt.effect.EitherPath;
+import org.higherkindedj.hkt.effect.Path;
+import org.higherkindedj.hkt.effect.TryPath;
+import org.higherkindedj.hkt.effect.VTaskPath;
+import org.higherkindedj.hkt.effect.ValidationPath;
+import org.higherkindedj.hkt.either.Either;
+import org.higherkindedj.hkt.expression.ForPath;
+import org.higherkindedj.hkt.nonemptylist.NonEmptyList;
+import org.higherkindedj.hkt.trymonad.Try;
+```
+
+---
+
+## Recipe 1: `try`/`catch` to `TryPath` {#recipe-1-trycatch-to-trypath}
+
+Asking a courier for a quote may throw an `IOException`. When it does, the method uses the standard charge. `handling` works out a small extra charge, and throws on an order with no lines, which is a bug.
+
+### Before
+
+```java
+  static BigDecimal deliveryBefore(Courier courier, Order order, Consumer<String> warn) {
+    try {
+      return courier.quote(order).add(handling(order));
+    } catch (IOException unreachable) {
+      warn.accept("no quote, using the standard charge");
+      return STANDARD_DELIVERY;
+    }
+  }
+
+```
+
+### After
+
+```java
+  static TryPath<BigDecimal> delivery(Courier courier, Order order, Consumer<String> warn) {
+    return Path.tryPath(Try.attempt(() -> courier.quote(order)))
+        .map(quote -> quote.add(handling(order)))
+        .recoverWith(
+            thrown -> {
+              if (thrown instanceof IOException) {
+                warn.accept("no quote, using the standard charge");
+                return Path.success(STANDARD_DELIVERY);
+              }
+              // anything else is a bug, so it stays a failure
+              return Path.failure(thrown);
+            });
+  }
+
+```
+
+```java
+    Try<BigDecimal> quoted = delivery(StubCourier.quoting(), order, warn).run();
+    // Success(5.50)
+    Try<BigDecimal> standard = delivery(StubCourier.down(), order, warn).run();
+    // Success(4.99)
+```
+
+`courier.quote` throws a checked exception. A lambda passed to `Path.tryOf` cannot throw one. A lambda passed to [`Try.attempt`](../monads/try_monad.md) can, and `Path.tryPath` puts its result on a Path.
+
+**What you gain:** the method returns its failure as a value, so a caller can add a step, or another fallback, without a second `try`. The After is no shorter, so a `try` that nobody builds on can stay as it is. To give the caller an error of your own in place of the exception, see [TryPath → EitherPath](conversions.md#trypath--eitherpath).
+
+~~~admonish warning title="`recover` handles every exception"
+The Before catches an `IOException` and lets anything else through. `recover` is given every exception, a bug in a later step included:
+
+```java
+    TryPath<BigDecimal> hidden =
+        Path.tryPath(Try.attempt(() -> StubCourier.quoting().quote(broken)))
+            .map(quote -> quote.add(MigrationBook.handling(broken))) // throws: a bug
+            .recover(thrown -> STANDARD_DELIVERY); // handles the bug too
+
+    assertThat(hidden.run()).isEqualTo(Try.success(STANDARD_DELIVERY));
+```
+
+So the After uses `recoverWith`, and returns any other exception as a failure.
+~~~
+
+A caller that needs the plain number has to say what a bug does. `getOrElse` would hide it behind the default. `fold` can throw it again:
+
+```java
+  static BigDecimal deliveryOrThrow(Courier courier, Order order, Consumer<String> warn) {
+    return delivery(courier, order, warn)
+        .run()
+        .fold(
+            bug -> {
+              throw new IllegalStateException("no delivery charge for order " + order.id(), bug);
+            },
+            charge -> charge);
+  }
+
+```
+
+---
+
+## Recipe 2: `Optional` chains to `MaybePath` {#recipe-2-optional-chains-to-maybepath}
+
+This method finds the price of an item on an order. There may be no such order, and the order may have no such line.
+
+### Before
+
+```java
+  static BigDecimal priceBefore(JpaOrders orders, UUID id, String sku) {
+    return orders
+        .findById(id)
+        .flatMap(order -> lineFor(order, sku))
+        .map(LineItem::price)
+        .orElse(BigDecimal.ZERO);
+  }
+
+```
+
+### After
+
+```java
+  static BigDecimal price(JpaOrders orders, UUID id, String sku) {
+    return Path.maybe(orders.findById(id))
+        .via(order -> Path.maybe(lineFor(order, sku)))
+        .map(LineItem::price)
+        .getOrElse(BigDecimal.ZERO);
+  }
+
+```
+
+**What you gain:** a chain this short gains little. `via` is `Optional.flatMap` under the name every Path uses. The gain comes when a caller asks which of the two was missing.
+
+### When the chain needs a typed error {#when-the-chain-needs-a-typed-error}
+
+An `Optional` has nowhere to put a reason. `toEitherPath` gives each empty step its own error, here a variant of the sealed `EditError`, and the steps stay where they are:
+
+```java
+  static EitherPath<EditError, BigDecimal> priceOrReason(JpaOrders orders, UUID id, String sku) {
+    return Path.maybe(orders.findById(id))
+        .toEitherPath(EditError.noSuchOrder(id))
+        .via(order -> Path.maybe(lineFor(order, sku)).toEitherPath(EditError.noSuchLine(id, sku)))
+        .map(LineItem::price);
+  }
+
+```
+
+```java
+    Either<EditError, BigDecimal> lamp = priceOrReason(orders, PLACED, "LAMP").run();
+    // Right(40.00)
+    Either<EditError, BigDecimal> rug = priceOrReason(orders, PLACED, "RUG").run();
+    // Left(NoSuchLine[orderId=00000000-0000-0000-0000-000000000001, sku=RUG])
+```
+
+---
+
+## Recipe 3: nested null checks to `MaybePath` {#recipe-3-nested-null-checks-to-maybepath}
+
+An older client returns an object. It may be null, and so may the depot and the address inside it:
+
+```java
+  /** What an older courier client returns: the depot and its address may be null. */
+  record Tracking(@Nullable Depot lastSeen) {}
+
+  record Depot(@Nullable Address address) {}
+
+```
+
+### Before
+
+```java
+  static String townBefore(Map<UUID, Tracking> trackings, UUID id) {
+    Tracking tracking = trackings.get(id);
+    if (tracking != null) {
+      Depot depot = tracking.lastSeen();
+      if (depot != null) {
+        Address address = depot.address();
+        if (address != null) {
+          return address.city();
+        }
+      }
+    }
+    return "not known";
+  }
+
+```
+
+### After
+
+```java
+  static String town(Map<UUID, Tracking> trackings, UUID id) {
+    return Path.maybe(trackings.get(id))
+        .map(Tracking::lastSeen)
+        .map(Depot::address)
+        .map(Address::city)
+        .getOrElse("not known");
+  }
+
+```
+
+**What you gain:** the checks are gone, and so is the chance of missing one. `Path.maybe` makes a null into `Nothing`, a `map` whose function gives null does the same, and the steps after a `Nothing` are skipped. `Optional.ofNullable` and `Optional.map` do this too, so if the chain ends here, an `Optional` is enough. Use the Path when a later step needs [a typed error](#when-the-chain-needs-a-typed-error).
+
+---
+
+## Recipe 4: nested futures to `CompletableFuturePath` {#recipe-4-completablefuture-nesting-to-completablefuturepath}
+
+A client library returns a future from every call:
+
+```java
+  /** The order service's calls, from a client library that returns futures. */
+  interface Calls {
+    CompletableFuture<Order> find(UUID id);
+
+    CompletableFuture<BigDecimal> quote(Order order);
+
+    CompletableFuture<PaymentReceipt> charge(Order order, BigDecimal amount);
+  }
+
+```
+
+The order's total needs the order and the courier's quote, and uses the standard charge if the courier fails. `goods` adds up the order's lines.
+
+### Before
+
+```java
+  static CompletableFuture<BigDecimal> totalBefore(Calls calls, UUID id) {
+    return calls
+        .find(id)
+        .thenCompose(
+            order ->
+                calls
+                    .quote(order)
+                    .exceptionally(thrown -> STANDARD_DELIVERY)
+                    .thenApply(delivery -> goods(order).add(delivery)));
+  }
+
+```
+
+### After
+
+```java
+  static CompletableFuturePath<BigDecimal> total(Calls calls, UUID id) {
+    return Path.future(calls.find(id)).via(order -> withDelivery(calls, order));
+  }
+
+  static CompletableFuturePath<BigDecimal> withDelivery(Calls calls, Order order) {
+    return Path.future(calls.quote(order))
+        .recover(thrown -> STANDARD_DELIVERY)
+        .map(delivery -> goods(order).add(delivery));
+  }
+
+```
+
+**What you gain:** the same method names as every other Path, and a `recover` that is given the exception itself. `exceptionally` is often given a `CompletionException` wrapped round it, depending on which stage failed. `run()` gives the `CompletableFuture` back to a caller that needs one. [CompletableFuture](../monads/cf_monad.md#on-a-completablefuturepath) shows `withTimeout`, `parZipWith` and `toEitherPath()`. To make two independent calls at the same time, see [Parallel Composition](composition.md#parallel-composition).
+
+One answer differs. A Path takes a `null` answer as a failure, so if the courier answers `null` the After uses the standard charge. The Before throws a `NullPointerException`.
+
+### When a later step needs two earlier answers {#when-a-later-step-needs-two-earlier-answers}
+
+The charge needs the order and the quote, so each step nests inside the one before, and a `CompletableFuturePath` would nest in the same way:
+
+```java
+  record Paid(Order order, BigDecimal delivery, PaymentReceipt receipt) {}
+
+  static CompletableFuture<Paid> payBefore(Calls calls, UUID id) {
+    return calls
+        .find(id)
+        .thenCompose(
+            order ->
+                calls
+                    .quote(order)
+                    .thenCompose(
+                        delivery ->
+                            calls
+                                .charge(order, goods(order).add(delivery))
+                                .thenApply(receipt -> new Paid(order, delivery, receipt))));
+  }
+
+```
+
+A [`ForPath`](forpath_comprehension.md) keeps every earlier answer in reach, so the steps stay level. It takes no `CompletableFuturePath`, so a [`VTaskPath`](path_vtask.md) waits for each future:
+
+```java
+  static VTaskPath<Paid> pay(Calls calls, UUID id) {
+    return ForPath.from(waitFor(() -> calls.find(id)))
+        .from(order -> waitFor(() -> calls.quote(order)))
+        .from(
+            // a tuple of the two answers so far: the order, then the quote
+            bound -> {
+              BigDecimal amount = goods(bound._1()).add(bound._2());
+              return waitFor(() -> calls.charge(bound._1(), amount));
+            })
+        .yield(Paid::new);
+  }
+
+  // get() can be interrupted, so a timeout on the path ends on time. join() cannot
+  static <A> VTaskPath<A> waitFor(Supplier<CompletableFuture<A>> call) {
+    return Path.vtask(
+        () -> {
+          try {
+            return call.get().get();
+          } catch (ExecutionException failed) {
+            switch (failed.getCause()) { // what the call threw
+              case Exception thrown -> throw thrown;
+              case Error error -> throw error;
+              case null, default -> throw failed;
+            }
+          }
+        });
+  }
+
+```
+
+The caller chooses the thread that waits. `pay(calls, id).runAsync()` waits on a virtual thread, which is cheap to block, and gives a future back. `unsafeRun()` waits on the thread that calls it. A failed call arrives as it does in the Before, because `waitFor` takes what the call threw out of the `ExecutionException` that `get()` throws.
+
+A time limit then goes on the whole path:
+
+```java
+  static VTaskPath<Paid> payWithin(Calls calls, UUID id, Duration limit) {
+    return pay(calls, id).withTimeout(limit);
+  }
+
+```
+
+~~~admonish warning title="The limit ends the wait, not the call"
+At the limit the path fails with a `TimeoutException`, and the call behind the future goes on. If that call is the charge, the card may still be charged. So do not [retry](../resilience/combined.md) a payment that timed out, unless it carries an idempotency key.
+~~~
+
+A future with nothing to return, such as a `CompletableFuture<Void>`, completes with `null`, and a Path refuses that. Turn the `null` into a `Unit` first, with `future.thenApply(done -> Unit.INSTANCE)`.
+
+~~~admonish warning title="A future has already started, and a `VTaskPath` has not"
+A method that returns a future has already begun its work. A `VTaskPath` does nothing until it is run, and does it again on each run:
+
+```java
+    CompletableFuture<Paid> begun = payBefore(calls, PLACED);
+    assertThat(calls.charges).hasValue(1); // charged, and nobody has asked
+
+    VTaskPath<Paid> described = pay(calls, PLACED);
+    assertThat(calls.charges).hasValue(1); // nothing more has been charged
+
+    described.runAsync().join(); // runs it, and waits, on a virtual thread
+    assertThat(calls.charges).hasValue(2);
+```
+~~~
+
+---
+
+## Recipe 5: a list of errors to `ValidationPath` {#recipe-5-accumulating-validation-errors-to-validationpath}
+
+A form has three fields, and the customer should hear of every fault at once.
+
+### Before
+
+```java
+  record BuyerForm(String name, String email, int quantity) {}
+
+  record Buyer(Customer customer, int quantity) {}
+
+  static Buyer buyerBefore(BuyerForm form) {
+    List<String> errors = new ArrayList<>();
+    if (form.name().isBlank()) {
+      errors.add("a name is required");
+    }
+    if (!form.email().contains("@")) {
+      errors.add("the email address needs an @");
+    }
+    if (form.quantity() < 1) {
+      errors.add("the quantity must be at least 1");
+    }
+    if (!errors.isEmpty()) {
+      throw new IllegalArgumentException(String.join("; ", errors));
+    }
+    return new Buyer(new Customer(form.name(), new EmailAddress(form.email())), form.quantity());
+  }
+
+```
+
+### After
+
+```java
+  static ValidationPath<NonEmptyList<String>, String> name(String raw) {
+    return raw.isBlank() ? Path.invalidNel("a name is required") : Path.validNel(raw);
+  }
+
+  static ValidationPath<NonEmptyList<String>, EmailAddress> email(String raw) {
+    return raw.contains("@")
+        ? Path.validNel(new EmailAddress(raw))
+        : Path.invalidNel("the email address needs an @");
+  }
+
+  static ValidationPath<NonEmptyList<String>, Integer> quantity(int raw) {
+    return raw < 1 ? Path.invalidNel("the quantity must be at least 1") : Path.validNel(raw);
+  }
+
+  // All three run, and every error is kept
+  static ValidationPath<NonEmptyList<String>, Buyer> buyer(BuyerForm form) {
+    return name(form.name())
+        .zipWith3Accum(
+            email(form.email()),
+            quantity(form.quantity()),
+            (name, email, quantity) -> new Buyer(new Customer(name, email), quantity));
+  }
+
+```
+
+**What you gain:** each check is a method you can test and use again, and no `if` can forget to add its error. The After builds the `Buyer` only when all three checks have passed.
+
+The `Nel` in `validNel` and `invalidNel` is `NonEmptyList`, so a refused form always has a first error. The errors here are plain text, to match the Before. [ValidationPath](path_validation.md) puts each error under its field, for up to sixteen fields. To go on to steps that need the `Buyer`, [convert to an `EitherPath`](conversions.md#eitherpath--validationpath).
+
+---
+
+## Recipe 6: nested record updates to `FocusPath` {#recipe-6-deeply-nested-record-updates-to-focuspath}
+
+This method corrects the email address on an order. The address sits two records down, and records are immutable, so every record round it is rebuilt.
+
+### Before
+
+```java
+  static Order readdressedBefore(Order order, String address) {
+    Customer customer = order.customer();
+    Customer changed = new Customer(customer.name(), new EmailAddress(address));
+    return new Order(
+        order.id(), changed, order.lines(), order.placedAt(), order.currency(), order.status());
+  }
+
+```
+
+### After
+
+`@GenerateFocus` on each record generates `OrderFocus` and its paths:
+
+```java
+  static Order readdressed(Order order, String address) {
+    return OrderFocus.customer().email().value().set(address, order);
+  }
+
+```
+
+**What you gain:** the code names the field, and the path rebuilds the records round it. A field added to `Order` or `Customer` changes nothing here. [Focus DSL](../optics/focus_dsl.md) has the rest.
+
+### Combining with an Effect Path {#combining-with-effect-path}
+
+Where the order may be missing and the new address may be refused, set the field in the step that has both:
+
+```java
+  static EitherPath<EditError, Order> readdress(JpaOrders orders, UUID id, String address) {
+    return Path.maybe(orders.findById(id))
+        .toEitherPath(EditError.noSuchOrder(id))
+        .via(order -> checkEmail(address).map(valid -> readdressed(order, valid)));
+  }
+
+  static EitherPath<EditError, String> checkEmail(String address) {
+    return address.contains("@") ? Path.right(address) : Path.left(EditError.badEmail(address));
+  }
+
+```
+
+[Effects with Optics](focus_integration.md) reaches into a value that is already inside a Path.
 
 ~~~admonish tip title="See Also"
-- [Cheat Sheet](../cheatsheet.md) - One-page operator reference for all Path types
-- [Path Types](path_types.md) - Detailed reference for when to use each Path type
-- [Cookbook](patterns.md) - More real-world patterns and composition strategies
-- [Stack Archetypes](../transformers/archetypes.md) - Named patterns for common enterprise problems
+- [Path Types Overview](path_types.md): Which Path fits the job in front of you
+- [Cookbook](patterns.md): Recipes for a service that already returns Paths
+- [Cheat Sheet](../cheatsheet.md): Every Path type's operators on one page
 ~~~
 
 ---
@@ -7834,824 +7948,453 @@ The lens extracts and updates the postcode within the same `via` block, so the u
 
 # Effect Path Cookbook
 
-> *"When the going gets weird, the weird turn professional."*
+_Recipes for a service that already returns Paths, each one tested code from the order service._
+
+## Find your recipe {#quick-reference}
+
+| You want to | Recipe |
+|---|---|
+| Check a request whose parts have parts, and name every fault by its path | [A nested request](#nested-validation) |
+| Turn a repository's "nothing found" into an error the caller can act on | [From repository to service](#repository-pattern) |
+| Ask a second source when the first fails, and report each failure | [Fallback sources](#service-with-fallbacks) |
+| Say which step failed, without losing the error that stopped it | [Error enrichment](#error-enrichment) |
+| Carry on with a default, and leave a record that you did | [Recovery with logging](#recovery-with-logging) |
+| Answer a caller that expects an `Optional` or an exception | [Leaving Paths at the edge](#exposing-to-non-path-consumers) |
+| Test a method that returns a Path | [Testing](#testing-patterns) |
+
+For these jobs, the recipe is on the page that teaches them:
+
+| You want to | Go to |
+|---|---|
+| Check one request's fields, and keep every error | [ValidationPath](path_validation.md#in-use) |
+| Chain calls that each need the last one's answer | [Capstone: Placing an Order](capstone.md#the-method) |
+| Open a resource and be sure it is closed | [IOPath: Resource Management](path_io.md#resource-management) |
+| Describe work now and run it later | [IOPath](path_io.md#in-use) |
+| Make independent calls at the same time | [Parallel Composition](composition.md#parallel-composition) |
+| Try a failed call again | [Retry on a Path](../resilience/retry.md#path-native-retry) |
+| Try again, then ask a backup, then use a default | [Resilience Patterns](advanced_topics.md#resilience-patterns) |
+| Stop calling a service that is down | [A Breaker on a Path](../resilience/circuit_breaker.md#path-native-circuit-breakers) |
+| Put code that throws, or returns an `Optional` or a future, on a Path | [Coming from `try`/`catch`, `Optional` and `CompletableFuture`](migration_cookbook.md) |
+| See the mistakes others make | [Common mistakes](composition.md#common-mistakes), and [Convert at boundaries](conversions.md#convert-at-boundaries) |
+
+---
+
+<!-- source: Hunter S. Thompson, "Fear and Loathing at the Super Bowl", Rolling Stone 155, 28 February 1974; collected in The Great Shark Hunt -->
+> *"When the going gets weird, the weird turn pro."*
 >
-> — Hunter S. Thompson, *Fear and Loathing on the Campaign Trail '72*
+> — Hunter S. Thompson, "Fear and Loathing at the Super Bowl", *The Great Shark Hunt*
 
-Every codebase eventually gets weird. Edge cases multiply. Requirements
-contradict. Legacy systems refuse to behave. The patterns in this chapter
-are for those moments: tested approaches from production code where the
-weird was met professionally.
+Every service gets weird in time: a form inside a form, a rate service that is down on a Monday, a caller that will only take an exception. These recipes are for those days.
 
-These aren't academic exercises. They're recipes that survived contact with
-reality.
+~~~admonish example title="See Example Code"
+**The code on this page is [CookbookBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/cookbook/CookbookBook.java) and its [CookbookBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/cookbook/CookbookBookTest.java).**
+~~~
 
-~~~admonish info title="What You'll Learn"
-- Validation pipeline patterns for single fields and combined validations
-- Service layer patterns for repositories and chained service calls
-- IO effect patterns for resource management and composing effects
-- Error handling strategies: enrichment, recovery with logging, circuit breakers
-- Testing patterns for Path-returning methods
-- Integration patterns with existing code
+The recipes use these imports:
+
+<!-- verify -->
+```java
+import org.higherkindedj.hkt.effect.EitherPath;
+import org.higherkindedj.hkt.effect.IOPath;
+import org.higherkindedj.hkt.effect.Path;
+import org.higherkindedj.hkt.effect.TryPath;
+import org.higherkindedj.hkt.effect.ValidationPath;
+import org.higherkindedj.hkt.either.Either;
+import org.higherkindedj.hkt.nonemptylist.NonEmptyList;
+import org.higherkindedj.hkt.trymonad.Try;
+import org.higherkindedj.hkt.validated.FieldError;
+import org.higherkindedj.hkt.validated.Validated;
+```
+
+---
+
+## A nested request {#nested-validation}
+
+A checkout form holds a buyer and an address, and each has fields of its own:
+
+```java
+  record BuyerForm(String name, String email) {}
+
+  record AddressForm(String street, String city, String postcode) {}
+
+  record CheckoutForm(BuyerForm buyer, AddressForm deliverTo) {}
+
+  /** The same form once every part of it has passed its check. */
+  record Checkout(Customer buyer, Address deliverTo) {}
+
+```
+
+Give each part a method that checks it, and put the parts together the way the form does. A part the client left out arrives as `null`, so each method refuses that first:
+
+```java
+  static ValidationPath<NonEmptyList<FieldError>, Checkout> checkout(CheckoutForm form) {
+    return Path.fields()
+        .field("buyer", buyer(form.buyer()))
+        .field("deliverTo", address(form.deliverTo()))
+        .apply(Checkout::new);
+  }
+
+  static ValidationPath<NonEmptyList<FieldError>, Customer> buyer(BuyerForm form) {
+    if (form == null) { // the client left the whole part out
+      return Path.invalidNel(FieldError.of("is required"));
+    }
+    return Path.fields()
+        .field("name", required(form.name()))
+        .field("email", email(form.email()))
+        .apply(Customer::new);
+  }
+
+  static ValidationPath<NonEmptyList<FieldError>, Address> address(AddressForm form) {
+    if (form == null) {
+      return Path.invalidNel(FieldError.of("is required"));
+    }
+    return Path.fields()
+        .field("street", required(form.street()))
+        .field("city", required(form.city()))
+        .field("postcode", required(form.postcode()))
+        .apply(Address::new);
+  }
+
+```
+
+Each field's check says only what is wrong, and knows nothing of where it is used. The `Nel` in `validNel` and `invalidNel` is `NonEmptyList`, so a refused form always has a first error:
+
+```java
+  static ValidationPath<NonEmptyList<FieldError>, String> required(String raw) {
+    return raw == null || raw.isBlank()
+        ? Path.invalidNel(FieldError.of("is required"))
+        : Path.validNel(raw);
+  }
+
+  static ValidationPath<NonEmptyList<FieldError>, EmailAddress> email(String raw) {
+    return raw != null && raw.contains("@")
+        ? Path.validNel(new EmailAddress(raw))
+        : Path.invalidNel(FieldError.of("is not an email address"));
+  }
+
+```
+
+`field("buyer", …)` puts `buyer.` in front of every error from inside it. So one run reports faults at any depth, each under the path the client sent:
+
+```java
+    CheckoutForm form =
+        new CheckoutForm(
+            new BuyerForm("Ada", "ada.example.com"), new AddressForm("1 High Street", "York", ""));
+
+    Validated<NonEmptyList<FieldError>, Checkout> refused = checkout(form).run();
+    // Invalid(NonEmptyList[buyer.email: is not an email address, deliverTo.postcode: is required])
+```
+
+A part the client may leave out becomes an `Optional`, and is still checked when it is there:
+
+```java
+  static ValidationPath<NonEmptyList<FieldError>, Optional<Address>> billing(AddressForm form) {
+    return form == null ? Path.validNel(Optional.empty()) : address(form).map(Optional::of);
+  }
+
+```
+
+`address` can check any address in this way, whatever its field is called. For a part that repeats, such as an order's lines, see [Locating a line](path_validation.md#locating-a-line).
+
+---
+
+## From repository to service {#repository-pattern}
+
+A repository answers "nothing found" with an empty `Optional`. Only the service knows whether that is an error, so it converts the empty `Optional` to one there:
+
+```java
+  static EitherPath<OrderError, Order> find(JpaOrders orders, UUID id) {
+    return Path.maybe(orders.findById(id)).toEitherPath(OrderError.notFound(id));
+  }
+
+  static EitherPath<OrderError, Order> findChangeable(JpaOrders orders, UUID id) {
+    return find(orders, id)
+        .via(
+            order ->
+                order.status() == OrderStatus.SHIPPED
+                    ? Path.left(OrderError.alreadyShipped(id))
+                    : Path.right(order));
+  }
+
+```
+
+`findChangeable` starts from `find`, so each rule is written once, and each refusal has a type of its own:
+
+```java
+    Either<OrderError, Order> missing = findChangeable(orders, UNKNOWN).run();
+    // Left(NotFound[orderId=00000000-0000-0000-0000-000000000009])
+    Either<OrderError, Order> shipped = findChangeable(orders, SHIPPED).run();
+    // Left(AlreadyShipped[orderId=00000000-0000-0000-0000-000000000002])
+```
+
+Leave the repository returning `Optional`. Another caller may treat the same empty answer as good news, such as a check that an order number is free.
+
+---
+
+## Fallback sources {#service-with-fallbacks}
+
+Ask the live rate service, then the stored rate, then use a fixed one. Each failure is worth a warning, even when the next source answers:
+
+```java
+  static TryPath<BigDecimal> rate(Rates live, Rates stored, Consumer<String> warn) {
+    return ask(live)
+        .peekFailure(thrown -> warn.accept("live rate: " + thrown))
+        .orElse(() -> ask(stored))
+        .peekFailure(thrown -> warn.accept("stored rate: " + thrown))
+        .recover(thrown -> FIXED_RATE);
+  }
+
+  static TryPath<BigDecimal> ask(Rates rates) {
+    return Path.tryPath(Try.attempt(rates::toEuros));
+  }
+
+```
+
+`orElse` takes a supplier, so the stored rate is asked for only when the live one fails. With both sources down, `warn` is called twice and the fixed rate is used:
+
+```java
+    Try<BigDecimal> fixed = rate(StubRates.down(), StubRates.down(), warn).run();
+    // Success(1.15)
+```
+
+`peekFailure` sees a failure and leaves it in place. The last `recover` handles every exception, a bug in `Rates` included. Where that matters, [recover only what you expect](migration_cookbook.md#recipe-1-trycatch-to-trypath).
+
+---
+
+## Error enrichment {#error-enrichment}
+
+`PaymentDeclined` says what went wrong, but not which step was running. `mapError` adds the step, and keeps the first error inside the new one. `charge` calls the payment gateway:
+
+```java
+  /** Which step failed, for which order, with the error that stopped it still inside. */
+  record StepFailed(String step, UUID orderId, OrderError cause) {}
+
+  static <A> EitherPath<StepFailed, A> during(
+      String step, UUID orderId, EitherPath<OrderError, A> path) {
+    return path.mapError(cause -> new StepFailed(step, orderId, cause));
+  }
+
+  static EitherPath<StepFailed, PaymentReceipt> pay(
+      JpaOrders orders, PaymentGateway gateway, UUID id) {
+    return during("find", id, find(orders, id))
+        .via(order -> during("charge", id, charge(gateway, order)));
+  }
+
+```
+
+The caller can log the step, and still switch on the cause:
+
+```java
+    Either<StepFailed, PaymentReceipt> declined =
+        pay(orders, StubGateway.declining("card_expired"), PLACED).run();
+    String step = declined.getLeft().step();
+    OrderError cause = declined.getLeft().cause();
+    // PaymentDeclined[orderId=00000000-0000-0000-0000-000000000001, code=card_expired]
+```
+
+~~~admonish warning title="Keep the error, not its text"
+Turning the error into a message throws away what the caller needs:
+
+```java
+  // The mistake: the text cannot say whether the card was refused or the order was missing
+  static EitherPath<String, PaymentReceipt> payFlattened(
+      JpaOrders orders, PaymentGateway gateway, UUID id) {
+    return find(orders, id)
+        .via(order -> charge(gateway, order))
+        .mapError(cause -> "payment failed");
+  }
+
+```
+
+A refused card and a missing order now give the same `Left`, so no caller can answer one with a 402 and the other with a 404. Write the message at the edge, where the error is shown to someone.
 ~~~
 
 ---
 
-## Validation Pipelines
+## Recovery with logging {#recovery-with-logging}
 
-User input arrives untrustworthy. Every field might be missing, malformed,
-or actively hostile. Traditional validation scatters null checks and
-conditionals throughout your code. Path types let you build validation as
-composable pipelines where each rule is small, testable, and reusable.
+`recover` turns a failure into a value, and the failure is then gone. Report it in the same step:
 
-### Single Field Validation
-
-Each field gets its own validation function returning a Path:
-
-<!-- verify -->
 ```java
-EitherPath<String, String> validateEmail(String email) {
-    if (email == null || email.isBlank()) {
-        return Path.left("Email is required");
-    }
-    if (!email.contains("@")) {
-        return Path.left("Email must contain @");
-    }
-    if (!email.contains(".")) {
-        return Path.left("Email must contain a domain");
-    }
-    return Path.right(email.toLowerCase().trim());
-}
+  static <E, A> EitherPath<E, A> orDefault(
+      EitherPath<E, A> path, A fallback, String step, Consumer<String> warn) {
+    return path.recover(
+        error -> {
+          warn.accept(step + " failed: " + error + ". Using " + fallback);
+          return fallback;
+        });
+  }
+
 ```
 
-Or with modern pattern matching:
+The function runs only on a failure, so a success logs nothing. Pass the logger in as a `Consumer<String>`, such as `log::warn`, and a test can collect the warnings in a list.
 
-<!-- verify -->
-```java
-EitherPath<String, String> validateEmail(String email) {
-    return switch (email) {
-        case null -> Path.left("Email is required");
-        case String e when e.isBlank() -> Path.left("Email is required");
-        case String e when !e.contains("@") -> Path.left("Email must contain @");
-        case String e when !e.contains(".") -> Path.left("Email must have a domain");
-        case String e -> Path.right(e.toLowerCase().trim());
-    };
-}
-```
-
-The validated value may be transformed (lowercase, trimmed); the Path
-carries the clean version forward.
-
-### Combining Validations (Fail-Fast)
-
-When all fields must be valid to proceed:
-
-<!-- verify -->
-```java
-record User(String name, String email, int age) {}
-
-EitherPath<String, User> validateUser(UserInput input) {
-    return validateName(input.name())
-        .zipWith3(
-            validateEmail(input.email()),
-            validateAge(input.age()),
-            User::new
-        );
-}
-```
-
-First failure stops processing. For user-facing forms, this is often too
-abrupt; see the next pattern.
-
-### Combining Validations (Accumulating)
-
-When users deserve to see all problems at once:
-
-<!-- verify -->
-```java
-ValidationPath<List<String>, User> validateUserAccumulating(UserInput input) {
-    return validateNameV(input.name())
-        .zipWith3Accum(
-            validateEmailV(input.email()),
-            validateAgeV(input.age()),
-            User::new
-        );
-}
-
-// Usage
-validateUserAccumulating(input).run().fold(
-    errors -> showAllErrors(errors),  // ["Name too short", "Invalid email"]
-    user -> proceed(user)
-);
-```
-
-The difference is respect for the user's time.
-
-### Nested Validation
-
-Complex objects with nested structures:
-
-<!-- verify -->
-```java
-record Registration(User user, Address address, List<Preference> prefs) {}
-
-EitherPath<String, Registration> validateRegistration(RegistrationInput input) {
-    EitherPath<String, User> user = validateUser(input.user());
-
-    EitherPath<String, Address> address = validateStreet(input.street())
-        .zipWith3(
-            validateCity(input.city()),
-            validatePostcode(input.postcode()),
-            Address::new
-        );
-
-    EitherPath<String, List<Preference>> prefs =
-        validatePreferences(input.preferences());
-
-    return user.zipWith3(address, prefs, Registration::new);
-}
-```
-
-Each sub-validation is independent; they combine at the end.
+Use a default only where a wrong answer does little harm. A missing recommendation can become an empty list; a missing price should stay an error.
 
 ---
 
-## Service Layer Patterns
+## Leaving Paths at the edge {#exposing-to-non-path-consumers}
 
-Services orchestrate multiple operations: fetching data, applying business
-rules, calling external systems. Each step might fail differently. Path types
-make the orchestration explicit.
+Some callers will not take a Path: a framework that expects an `Optional`, or older code that expects an exception. Keep the Path method, and add a thin one beside it:
 
-### Repository Pattern
-
-Repositories return `Maybe` (absence is expected). Services convert to
-`Either` (absence becomes an error in context):
-
-<!-- verify -->
 ```java
-public class UserRepository {
-    private final JdbcTemplate jdbcTemplate = new JdbcTemplate();
+  // For a caller that expects an Optional: the reason is dropped here, on purpose
+  static Optional<Order> findOptional(JpaOrders orders, UUID id) {
+    return find(orders, id).toOptionalPath().run();
+  }
 
-    public Maybe<User> findById(String id) {
-        return Maybe.fromOptional(
-            jdbcTemplate.queryForOptional("SELECT...", id)
-        );
+  // For a caller that expects an exception: it carries the error, not only its text
+  static Order getChangeable(JpaOrders orders, UUID id) {
+    return findChangeable(orders, id)
+        .run()
+        .fold(
+            error -> {
+              throw new OrderRefused(error);
+            },
+            order -> order);
+  }
+
+  static final class OrderRefused extends RuntimeException {
+    private final OrderError error;
+
+    OrderRefused(OrderError error) {
+      super(error.toString());
+      this.error = error;
     }
 
-    public Maybe<User> findByEmail(String email) {
-        return Maybe.fromOptional(
-            jdbcTemplate.queryForOptional("SELECT...", email)
-        );
+    OrderError error() {
+      return error;
     }
-}
+  }
 
 ```
 
+`fold` makes both outcomes give an `Order` or throw, so no branch is forgotten. The exception carries the `OrderError`, so an exception handler can still switch on it.
+
+~~~admonish tip title="At the Spring boundary"
+A Spring controller needs neither method. It can return the `EitherPath`, and the [starter writes the response](capstone.md#spring-boundary).
+~~~
+
+---
+
+## Testing {#testing-patterns}
+
+A method that returns a Path needs no mocks to test its failures, because a failure is a value to compare. The assertions come from [`hkj-test`](../tooling/test_assertions.md) and AssertJ, and the stubs are ordinary classes:
+
 <!-- verify -->
 ```java
-public class UserService {
-    private final UserRepository repository;
-
-    public UserService(UserRepository repository) {
-        this.repository = repository;
-    }
-
-    public EitherPath<UserError, User> getById(String id) {
-        return Path.maybe(repository.findById(id))
-            .toEitherPath(new UserError.NotFound(id));
-    }
-
-    public EitherPath<UserError, User> getByEmail(String email) {
-        return Path.maybe(repository.findByEmail(email))
-            .toEitherPath(new UserError.NotFound(email));
-    }
-}
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.higherkindedj.hkt.assertions.EitherAssert.assertThatEither;
+import static org.higherkindedj.hkt.assertions.TryAssert.assertThatTry;
+import static org.higherkindedj.hkt.assertions.ValidatedAssert.assertThatValidated;
 ```
 
-The conversion happens at the layer boundary. Repository callers get `Maybe`;
-service callers get `Either` with meaningful errors.
+### Test each outcome {#testing-success-and-failure}
 
-### Chained Service Calls
+In these tests, `orders()` is an in-memory repository. It has two orders, `PLACED` and `SHIPPED`, and none under the id `UNKNOWN`:
 
-When each step depends on previous results, use `ForPath` to keep all
-intermediate values in scope via the accumulated tuple:
-
-<!-- verify -->
 ```java
-public class OrderService {
-    private final UserService users;
-    private final InventoryService inventory;
-    private final PaymentService payments;
+  @Test
+  @DisplayName("an order that can change is found")
+  void findsAnOrderThatCanChange() {
+    assertThatEither(findChangeable(orders(), PLACED).run())
+        .hasRight(order(PLACED, OrderStatus.NEW));
+  }
 
-    public OrderService(UserService users, InventoryService inventory,
-            PaymentService payments) {
-        this.users = users;
-        this.inventory = inventory;
-        this.payments = payments;
-    }
+  @Test
+  @DisplayName("a missing order and a shipped one are refused, each for its own reason")
+  void refusesAMissingOrShippedOrder() {
+    assertThatEither(findChangeable(orders(), UNKNOWN).run()).hasLeft(OrderError.notFound(UNKNOWN));
+    assertThatEither(findChangeable(orders(), SHIPPED).run())
+        .hasLeft(OrderError.alreadyShipped(SHIPPED));
+  }
 
-    public EitherPath<OrderError, Order> placeOrder(
-            String userId, List<Item> items) {
-        return ForPath.from(users.getById(userId)
-                .mapError(OrderError::fromUserError))
-            .from(user -> inventory.reserve(items)
-                .mapError(OrderError::fromInventoryError))
-            .from(t -> payments.charge(t._1(), t._2().total())  // user, reservation
-                .mapError(OrderError::fromPaymentError))
-            .yield((user, reservation, payment) ->
-                createOrder(user, items, payment));
-    }
-
-    private Order createOrder(User user, List<Item> items, Payment payment) {
-        return new Order(payment.reference());
-    }
-}
 ```
 
-Each `mapError` translates the sub-service error into the order domain.
-The `yield` destructures all three values by name, and the `Order` is
-created only if all steps succeed.
+`hasLeft` compares the whole error, so the test also checks which order was refused.
 
-### Service with Fallbacks
+### Test that a failure stops the chain {#testing-error-propagation}
 
-When multiple sources can satisfy a request:
+The outcome alone does not show that later steps were skipped. `PaymentGateway` has one method, so a lambda can stand in for it and count its calls:
 
-<!-- verify -->
 ```java
-public class ConfigService {
-    private static final Logger log = new Logger();
+  @Test
+  @DisplayName("a missing order charges no card")
+  void chargesNothingForAMissingOrder() {
+    AtomicInteger charges = new AtomicInteger();
+    PaymentGateway gateway =
+        (order, amount) -> {
+          charges.incrementAndGet();
+          return Either.right(new PaymentReceipt(order.id(), amount, "ch_1"));
+        };
 
-    public EitherPath<ConfigError, Config> loadConfig() {
-        return Path.either(loadFromFile())
-            .recoverWith(e -> {
-                log.warn("File config unavailable: {}", e.getMessage());
-                return Path.either(loadFromEnvironment());
-            })
-            .recoverWith(e -> {
-                log.warn("Env config unavailable: {}", e.getMessage());
-                return Path.right(Config.defaults());
+    assertThatEither(pay(orders(), gateway, UNKNOWN).run())
+        .hasLeft(new StepFailed("find", UNKNOWN, OrderError.notFound(UNKNOWN)));
+    assertThat(charges).hasValue(0);
+  }
+
+```
+
+### Test every fault in a form {#testing-every-fault}
+
+`hasFieldErrors` takes each error as `path: message`:
+
+```java
+    assertThatValidated(checkout(bad).run())
+        .hasFieldErrors(
+            "buyer.name: is required",
+            "buyer.email: is not an email address",
+            "deliverTo.street: is required",
+            "deliverTo.postcode: is required");
+```
+
+### Test a rule over many inputs {#property-based-testing}
+
+An example test covers the cases you thought of. A property states a rule, and [jqwik](https://jqwik.net/) tries it on many combinations of inputs. Here the rule is that an address has one fault for each blank field:
+
+```java
+  @Property(tries = 50)
+  void reportsOneFaultForEachBlankField(
+      @ForAll("fields") String street,
+      @ForAll("fields") String city,
+      @ForAll("fields") String postcode) {
+    long blank = Stream.of(street, city, postcode).filter(String::isBlank).count();
+
+    int faults =
+        address(new AddressForm(street, city, postcode)).run().fold(NonEmptyList::size, valid -> 0);
+
+    assertThat(faults).isEqualTo((int) blank);
+  }
+
+  @Provide
+  Arbitrary<String> fields() {
+    return Arbitraries.of("", "  ", "York", "YO1 7HH");
+  }
+```
+
+### Test a deferred Path {#testing-deferred-effects}
+
+An `IOPath` does nothing until it is run. A test can check that nothing has happened before the run, and that the work is done after it. `runSafe()` gives a `Try`, so an exception is a value here too:
+
+```java
+    AtomicInteger asked = new AtomicInteger();
+    IOPath<BigDecimal> quote =
+        Path.ioCallable(
+            () -> {
+              asked.incrementAndGet();
+              return StubCourier.down().quote(order(PLACED, OrderStatus.NEW));
             });
-    }
 
-    private Either<ConfigError, Config> loadFromFile() {
-        return Either.right(new Config("file"));
-    }
+    assertThat(asked).hasValue(0); // built, and nothing asked
 
-    private Either<ConfigError, Config> loadFromEnvironment() {
-        return Either.right(new Config("env"));
-    }
-}
+    assertThatTry(quote.runSafe()).isFailure();
+    assertThat(asked).hasValue(1); // run, and its exception held
 ```
-
-The logs record what was tried; the caller gets a working config or a clear
-failure.
-
----
-
-## IO Effect Patterns
-
-### Resource Management
-
-`withResource` opens a resource, uses it and closes it, whether the use succeeds or fails:
-
-<!-- verify -->
-```java
-IOPath<ProcessResult> process(File file) {
-    return IOPath.withResource(() -> openReader(file), reader -> processContent(reader))
-        .guarantee(() -> log.debug("Processing complete: {}", file));
-}
-```
-
-`guarantee` adds a step of your own that runs however the path ends. It closes nothing itself.
-
-A JDBC connection takes the same shape:
-
-<!-- verify -->
-```java
-public IOPath<Result> withConnection(Function<Connection, Result> action) {
-    return IOPath.withResource(() -> dataSource.getConnection(), action);
-}
-```
-
-`getConnection()` throws the checked `SQLException`. `withResource` takes a `Callable` to open the resource, so the call goes in as it is, and the path fails with the original exception. If `close()` throws after `action` has succeeded, the path fails too, as [When the release throws](path_io.md#when-the-release-throws) explains.
-
-### Composing Effect Pipelines
-
-Build complex pipelines that execute later:
-
-<!-- verify -->
-```java
-IOPath<Report> generateReport(ReportRequest request) {
-    return Path.ioRunnable(() -> log.info("Starting report: {}", request.id()))
-        .then(() -> Path.io(() -> fetchData(request)))
-        .via(data -> Path.io(() -> transform(data)))
-        .via(transformed -> Path.io(() -> aggregate(transformed)))
-        .via(aggregated -> Path.io(() -> format(aggregated)))
-        .peek(report -> log.info("Report ready: {} rows", report.rowCount()));
-}
-
-// Nothing happens until:
-Report report = pipeline.generateReport(reportRequest).unsafeRun();
-```
-
-### Expressing Parallel Intent
-
-While `IOPath` doesn't parallelise automatically, `zipWith` expresses
-independence:
-
-<!-- verify -->
-```java
-IOPath<CombinedData> fetchAll() {
-    IOPath<UserData> users = Path.io(() -> fetchUsers());
-    IOPath<ProductData> products = Path.io(() -> fetchProducts());
-    IOPath<OrderData> orders = Path.io(() -> fetchOrders());
-
-    return users.zipWith3(products, orders, CombinedData::new);
-}
-```
-
-A more sophisticated runtime could parallelise these. For now, they execute
-in sequence, but the structure is clear.
-
----
-
-## Error Handling Strategies
-
-### Error Enrichment
-
-Add context as errors propagate through layers:
-
-<!-- verify -->
-```java
-public <A> EitherPath<DetailedError, A> withContext(
-        EitherPath<AppError, A> path,
-        String operation,
-        Map<String, Object> context) {
-    return path.mapError(error -> new DetailedError(
-        error,
-        operation,
-        context,
-        Instant.now()
-    ));
-}
-
-// Usage
-EitherPath<DetailedError, User> detailed = withContext(
-    userService.getUser(id),
-    "getUser",
-    Map.of("userId", id, "requestId", requestId)
-);
-```
-
-When the error surfaces, you know what was happening and with what parameters.
-
-### Recovery with Logging
-
-Log the failure, provide a fallback:
-
-<!-- verify -->
-```java
-public <A> EitherPath<AppError, A> withRecoveryLogging(
-        EitherPath<AppError, A> path,
-        A fallback,
-        String operation) {
-    return path.recover(error -> {
-        log.warn("Operation '{}' failed: {}. Using fallback.",
-            operation, error);
-        return fallback;
-    });
-}
-```
-
-### Circuit Breaker
-
-Stop calling a failing service. The library's `CircuitBreaker` opens after a run of failures, turns
-calls away while it is open, and lets a probe through once its open duration has passed. It also
-times each call out after its `callTimeout`, 10 seconds by default. Share one per dependency:
-
-<!-- verify -->
-```java
-CircuitBreaker inventoryBreaker = CircuitBreaker.create(
-    CircuitBreakerConfig.builder()
-        .failureThreshold(5)
-        .openDuration(Duration.ofSeconds(30))
-        .build());
-
-EitherPath<OrderError, Availability> stock =
-    EitherPath.withCircuitBreaker(
-        () -> inventory.check(request.items()),
-        inventoryBreaker,
-        open -> new OrderError.InventoryFailed("inventory unavailable"));
-```
-
-An open circuit lands as a typed `Left`. A `Left` the service itself returns is an answer, not a
-fault, so it never trips the breaker. [Circuit Breaker](../resilience/circuit_breaker.md) has the
-state machine and its settings.
-
----
-
-## Resilience: Retry with Backoff
-
-> *"The protocol specified exponential backoff: wait one second, try again;
-> wait two seconds, try again; wait four seconds..."*
->
-> — Neal Stephenson, *Cryptonomicon*
-
-Transient failures (network blips, brief overloads) often succeed on retry.
-But retrying immediately can worsen the problem. The `RetryPolicy` API
-provides configurable backoff strategies.
-
-### Creating Retry Policies
-
-<!-- verify -->
-```java
-// Fixed delay: 100ms between each of 3 attempts
-RetryPolicy fixed = RetryPolicy.fixed(3, Duration.ofMillis(100));
-
-// Exponential backoff: 1s, 2s, 4s, 8s...
-RetryPolicy exponential = RetryPolicy.exponentialBackoff(5, Duration.ofSeconds(1));
-
-// With jitter to prevent thundering herd
-RetryPolicy jittered = RetryPolicy.exponentialBackoffWithJitter(5, Duration.ofSeconds(1));
-```
-
-### Applying Retry to Paths
-
-<!-- verify -->
-```java
-IOPath<Response> resilient = Path.io(() -> httpClient.get(url))
-    .withRetry(RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)));
-
-// Convenience method for simple cases
-IOPath<Response> simple = Path.io(() -> httpClient.get(url))
-    .retry(3, Duration.ofSeconds(1));  // Exponential backoff from that delay
-```
-
-### Configuring Retry Behaviour
-
-Policies are immutable but configurable:
-
-<!-- verify -->
-```java
-RetryPolicy policy = RetryPolicy.exponentialBackoff(5, Duration.ofMillis(100))
-    .withMaxDelay(Duration.ofSeconds(30))   // Cap maximum wait
-    .retryOn(IOException.class);             // Only retry I/O errors
-```
-
-### Selective Retry
-
-Not all errors should trigger retry:
-
-<!-- verify -->
-```java
-RetryPolicy selective = RetryPolicy.fixed(3, Duration.ofMillis(100))
-    .retryIf(ex ->
-        ex instanceof IOException ||
-        ex instanceof TimeoutException ||
-        (ex instanceof HttpException http && http.statusCode() >= 500));
-```
-
-### Combining Retry with Fallback
-
-<!-- verify -->
-```java
-IOPath<Data> robust = fetchFromPrimary()
-    .withRetry(RetryPolicy.exponentialBackoff(3, Duration.ofSeconds(1)))
-    .handleErrorWith(e -> {
-        log.warn("Primary exhausted, trying backup");
-        return fetchFromBackup()
-            .withRetry(RetryPolicy.fixed(2, Duration.ofMillis(100)));
-    })
-    .handleError(e -> {
-        log.error("All sources failed", e);
-        return Data.empty();
-    });
-```
-
-### Handling Exhausted Retries
-
-When all attempts fail, `RetryExhaustedException` is thrown:
-
-<!-- verify -->
-```java
-Data runOrFallBack() {
-    try {
-        resilient.unsafeRun();
-        return new Data("ok");
-    } catch (RetryExhaustedException e) {
-        log.error("All retries failed: {}", e.getMessage());
-        Throwable lastFailure = e.getCause();
-        return fallbackValue;
-    }
-}
-```
-
-### Retry Pattern Quick Reference
-
-| Strategy | Use Case |
-|----------|----------|
-| `fixed(n, delay)` | Known recovery time |
-| `exponentialBackoff(n, initial)` | Unknown recovery time |
-| `exponentialBackoffWithJitter(n, initial)` | Multiple clients retrying |
-| `.retryOn(ExceptionType.class)` | Selective retry |
-| `.withMaxDelay(duration)` | Cap every wait, a hinted one included |
-| `.delayFrom(RetryAfterHint::read)` | Wait as long as a failure that carries a `RetryAfterHint` asks, up to `maxDelay` |
 
 ~~~admonish tip title="See Also"
-See [Resource Management](path_io.md#resource-management) for `bracket` and `guarantee`,
-and [Resilience Patterns](../resilience/ch_intro.md) for retry, circuit breaker, bulkhead and saga.
-~~~
-
----
-
-## Testing Patterns
-
-Path-returning methods are straightforward to test. The explicit success/failure
-encoding means you can verify both paths without exception handling gymnastics.
-
-### Testing Success and Failure
-
-<!-- verify -->
-```java
-@Test
-void shouldReturnUserWhenFound() {
-    when(repository.findById("123")).thenReturn(Maybe.just(testUser));
-
-    EitherPath<UserError, User> result = service.getUser("123");
-
-    assertThat(result.run().isRight()).isTrue();
-    assertThat(result.run().getRight()).isEqualTo(testUser);
-}
-
-@Test
-void shouldReturnErrorWhenNotFound() {
-    when(repository.findById("123")).thenReturn(Maybe.nothing());
-
-    EitherPath<UserError, User> result = service.getUser("123");
-
-    assertThat(result.run().isLeft()).isTrue();
-    assertThat(result.run().getLeft()).isInstanceOf(UserError.NotFound.class);
-}
-```
-
-### Testing Error Propagation
-
-Verify that errors from nested operations surface correctly:
-
-<!-- verify -->
-```java
-@Test
-void shouldPropagatePaymentError() {
-    when(userService.getUser(any())).thenReturn(Path.right(testUser));
-    when(inventory.check(any())).thenReturn(Path.right(availability));
-    when(payments.charge(any(), any()))
-        .thenReturn(Path.left(new PaymentError("Declined")));
-
-    EitherPath<OrderError, Order> result = orderService.placeOrder(request);
-
-    assertThat(result.run().isLeft()).isTrue();
-    assertThat(result.run().getLeft())
-        .isInstanceOf(OrderError.PaymentFailed.class);
-
-    // Order creation should never be called
-    verify(orderRepository, never()).save(any());
-}
-```
-
-### Property-Based Testing
-
-Use jqwik or similar to verify laws across many inputs:
-
-<!-- verify -->
-```java
-@Property
-void functorIdentityLaw(@ForAll @StringLength(min = 1, max = 100) String value) {
-    MaybePath<String> path = Path.just(value);
-    MaybePath<String> mapped = path.map(Function.identity());
-
-    assertThat(mapped.run()).isEqualTo(path.run());
-}
-
-@Property
-void recoverAlwaysSucceeds(
-        @ForAll String errorMessage,
-        @ForAll String fallback) {
-    EitherPath<String, String> failed = Path.left(errorMessage);
-    EitherPath<String, String> recovered = failed.recover(e -> fallback);
-
-    assertThat(recovered.run().isRight()).isTrue();
-    assertThat(recovered.run().getRight()).isEqualTo(fallback);
-}
-```
-
-### Testing Deferred Effects
-
-Verify that `IOPath` defers execution:
-
-<!-- verify -->
-```java
-@Test
-void shouldDeferExecution() {
-    AtomicInteger callCount = new AtomicInteger(0);
-    IOPath<Integer> io = Path.io(() -> callCount.incrementAndGet());
-
-    assertThat(callCount.get()).isEqualTo(0);  // Not yet
-
-    int result = io.unsafeRun();
-
-    assertThat(callCount.get()).isEqualTo(1);  // Now
-    assertThat(result).isEqualTo(1);
-}
-
-@Test
-void shouldCaptureExceptionInRunSafe() {
-    IOPath<String> failing = Path.io(() -> {
-        throw new RuntimeException("test error");
-    });
-
-    Try<String> result = failing.runSafe();
-
-    assertThat(result.isFailure()).isTrue();
-    assertThat(result.fold(Throwable::getMessage, value -> value))
-        .isEqualTo("test error");
-}
-```
-
----
-
-## Integration with Existing Code
-
-Real projects have legacy code that throws exceptions, returns `Optional`,
-or uses patterns that predate functional error handling.
-
-### Wrapping Exception-Throwing APIs
-
-<!-- verify -->
-```java
-public class LegacyWrapper {
-    private final LegacyService legacy;
-
-    public LegacyWrapper(LegacyService legacy) {
-        this.legacy = legacy;
-    }
-
-    public TryPath<Data> fetchData(String id) {
-        return Path.tryOf(() -> legacy.fetchData(id));
-    }
-
-    public EitherPath<ServiceError, Data> fetchDataSafe(String id) {
-        return Path.tryOf(() -> legacy.fetchData(id))
-            .toEitherPath(ex -> new ServiceError("Fetch failed", ex));
-    }
-}
-```
-
-### Wrapping Optional-Returning APIs
-
-<!-- verify -->
-```java
-public class ModernWrapper {
-    private final ModernService modern;
-
-    public ModernWrapper(ModernService modern) {
-        this.modern = modern;
-    }
-
-    public MaybePath<User> findUser(String id) {
-        return Path.maybe(modern.findUser(id));
-    }
-}
-```
-
-### Exposing to Non-Path Consumers
-
-When callers expect traditional patterns:
-
-<!-- verify -->
-```java
-public class ServiceAdapter {
-    private final PathBasedService service;
-
-    public ServiceAdapter(PathBasedService service) {
-        this.service = service;
-    }
-
-    // For consumers expecting Optional
-    public Optional<User> findUser(String id) {
-        return service.findUser(id).run().toOptional();
-    }
-
-    // For consumers expecting exceptions
-    public User getUser(String id) throws UserNotFoundException {
-        Either<UserError, User> result = service.getUser(id).run();
-        if (result.isLeft()) {
-            throw new UserNotFoundException(result.getLeft().message());
-        }
-        return result.getRight();
-    }
-}
-```
-
----
-
-## Common Pitfalls
-
-### Pitfall 1: Excessive Conversion
-
-<!-- verify -->
-```java
-// Wasteful
-Path.maybe(findUser(id))
-    .toEitherPath(error)
-    .toMaybePath()
-    .toEitherPath(error);
-
-// Clean
-Path.maybe(findUser(id))
-    .toEitherPath(error);
-```
-
-### Pitfall 2: Side Effects in Pure Operations
-
-<!-- verify -->
-```java
-// Wrong
-path.map(user -> {
-    auditLog.record(user);  // Side effect in map!
-    return user;
-});
-
-// Right
-path.peek(user -> auditLog.record(user));
-```
-
-### Pitfall 3: Ignoring the Result
-
-<!-- verify -->
-```java
-// Bug: result discarded, nothing happens
-void processOrder(OrderRequest request) {
-    validateAndProcess(request);  // Returns EitherPath, ignored
-}
-
-// Fixed
-Either<OrderError, Order> processOrderAndKeepIt(OrderRequest request) {
-    return validateAndProcess(request).run();  // Actually execute
-}
-```
-
-### Pitfall 4: Treating All Errors the Same
-
-<!-- verify -->
-```java
-// Loses information
-EitherPath<String, User> flattened =
-    path.mapError(e -> "An error occurred");
-
-// Preserves structure
-EitherPath<DomainError, User> preserved =
-    path.mapError(e -> new DomainError(e.code(), e.message(), e));
-```
-
----
-
-## Quick Reference
-
-| Pattern | When to Use | Key Methods |
-|---------|-------------|-------------|
-| Single validation | Validate one field | `Path.right/left` |
-| Combined validation | Multiple independent fields | `zipWith`, `zipWithAccum` |
-| Record assembly | N validated fields, every error located | [`fields()` / `accumulate()`](../monads/validated_assembly.md) |
-| Repository wrapping | Maybe → Either at boundary | `toEitherPath` |
-| Service chaining | Sequential dependent calls | `via`, `mapError` |
-| Fallback chain | Multiple sources | `recoverWith` |
-| Resource management | Acquire/use/release | `bracket`, `withResource` |
-| Cleanup guarantee | Ensure finaliser runs | `guarantee` |
-| Effect pipeline | Deferred composition | `via`, `then`, `unsafeRun` |
-| Error enrichment | Add context | `mapError` |
-| Circuit breaker | Protect failing service | `recover`, `recoverWith` |
-| Retry with backoff | Transient failures | `withRetry`, `RetryPolicy` |
-| Selective retry | Specific exception types | `.retryOn()`, `.retryIf()` |
-
----
-
-## Summary
-
-The patterns in this chapter share a common theme: making the implicit explicit.
-Error handling becomes visible in the types. Composition becomes visible in
-the pipeline. Dependencies become visible in the choice of `via` vs `zipWith`.
-
-When the going gets weird (and it will), these patterns are your professional
-toolkit. They won't make the weirdness go away, but they'll help you handle
-it with composure.
-
-Continue to [Reader, State and Writer Paths](advanced_effects.md) for Reader, State, and
-Writer patterns.
-
-~~~admonish tip title="See Also"
-- [Validated Monad](../monads/validated_monad.md) - Accumulating validation errors
-- [MonadError](../functional/monad_error.md) - The type class behind error recovery
-- [IO Monad](../monads/io_monad.md) - Deferred effect execution
+- [Composition Patterns](composition.md): `via`, `zipWith` and `recover`, and when to use each
+- [Capability Interfaces](capabilities.md): Which Path has which operation
+- [Validated Assembly](../monads/validated_assembly.md): `fields()` and `accumulate()` in full
 ~~~
 
 ---
@@ -13403,7 +13146,7 @@ When `withTimeout` stops a retry during back-off, the `TimeoutException` keeps t
 ~~~admonish tip title="See Also"
 - [Circuit Breaker](circuit_breaker.md) - protecting against persistent failures
 - [Combined Patterns](combined.md) - composing retry with circuit breaker and bulkhead
-- [Effect Path API: Cookbook](../effect/patterns.md) - retry in the context of IOPath
+- [IOPath: Retry inside a resource](../effect/path_io.md#retry-inside-a-resource) - where the retry goes when a step opens a connection
 ~~~
 
 ---
@@ -14742,7 +14485,7 @@ The pages a returning reader comes back to, holding a question rather than readi
 | A Path that is built and never run, and a message that says so | [Capability Interfaces: discarded effect](capabilities.md#discarded-effect) |
 | One Path type, and you need another | [Type Conversions](conversions.md) |
 | A compiler message from a Path chain | [Common Compiler Errors](compiler_errors.md) |
-| A question a senior engineer asks before adopting Paths: stack traces, allocation, stack safety | [Production Readiness](production_readiness.md) |
+| A stack trace through a Path, a `StackOverflowError`, or a question about what a Path allocates | [Production Readiness](production_readiness.md) |
 | A job, and you want the Path type for it | [Path Types Overview](path_types.md) |
 | `try`/`catch`, a null check or a `CompletableFuture` chain, and you want its Path form | [Coming from try/catch, Optional and CompletableFuture](migration_cookbook.md) |
 | A resilience chain, and you want the order of its steps | [Combined Patterns](../resilience/combined.md) |
@@ -14759,55 +14502,84 @@ Most lookups start from one fact: a Path type either has an operation or it does
 
 # Capability Interfaces
 
-## _What Each Path Type Can Do_
+_Look up what a Path type can do, and what the compiler will not let you ask of it._
 
-> *"Caress the detail, the divine detail."*
+## Which capabilities each Path type has {#which-capabilities-each-path-type-has}
+
+A tick means the Path has the methods [the hierarchy](#the-hierarchy) lists for that capability. `Deferred` has no methods, and a tick there means the work waits until the Path is run.
+
+| Path | [Recoverable](#recoverable-monaderror) | [Effectful](#effectful-io) | [Accumulating](#accumulating-validated) | [Deferred](#deferred) |
+|------|:---:|:---:|:---:|:---:|
+| [`MaybePath`](path_maybe.md) | ✓ | · | · | · |
+| [`EitherPath`](path_either.md) | ✓ | · | · | · |
+| [`TryPath`](path_try.md) | ✓ | · | · | · |
+| [`ValidationPath`](path_validation.md) | ✓ | · | ✓ | · |
+| [`EitherOrBothPath`](path_either_or_both.md) | ✓ | · | ✓ | · |
+| [`IOPath`](path_io.md) | · | ✓ | · | ✓ |
+| [`VTaskPath`](path_vtask.md) | · | ✓ | · | ✓ |
+| [`VResultPath`](path_vresult.md) | ✓ | · | · | ✓ |
+| [`CompletableFuturePath`](../monads/cf_monad.md#on-a-completablefuturepath) | ✓ | · | · | · |
+| [`IdPath`](../monads/identity.md) | · | · | · | · |
+| [`OptionalPath`](path_maybe.md#optionalpath) | · | · | · | · |
+| [`LazyPath`](../monads/lazy_monad.md#on-a-lazypath) | · | · | · | ✓ |
+| [`ReaderPath`](../monads/reader_monad.md#on-a-readerpath) | · | · | · | ✓ |
+| [`WithStatePath`](../monads/state_monad.md#on-a-withstatepath) | · | · | · | ✓ |
+| [`WriterPath`](../monads/writer_monad.md#on-a-writerpath) | · | · | · | · |
+| [`ListPath`](../monads/list_monad.md#every-combination-or-position-by-position) | · | · | · | · |
+| [`NonDetPath`](../monads/list_monad.md#every-way-to-ship-an-order) | · | · | · | · |
+| [`StreamPath`](../monads/stream_monad.md#on-a-streampath) | · | · | · | ✓ |
+| [`VStreamPath`](path_vstream.md) | · | · | · | ✓ |
+| [`TrampolinePath`](../monads/trampoline_monad.md) | · | · | · | ✓ |
+| [`FreePath`](path_free.md) | · | · | · | ✓ |
+| [`FreeApPath`](path_freeap.md) | · | · | · | ✓ |
+| [`GenericPath`](path_source.md#genericpath) | · | · | · | · |
+
+Every Path is `Composable` and `Combinable`, and every Path but `FreeApPath` is `Chainable`, so the table leaves those three out.
+
+This table says why a Path lacks a capability you might expect, and what to use instead:
+
+| Path | Lacks | Because | Instead |
+|------|-------|---------|---------|
+| `IdPath` | `Recoverable` | It cannot fail | Nothing: it always holds a value |
+| `IOPath`, `VTaskPath` | `Recoverable` | Their failure is any `Throwable` | `handleError` and `handleErrorWith` from `Effectful`, or `catching`; `VTaskPath` also has `mapError` |
+| `OptionalPath` | `Recoverable` | An empty value is not an error | `orElsePath` for a value, `orElsePathGet` for another `OptionalPath` |
+| `FreeApPath` | `Chainable` | Its steps are independent | `zipWith` |
+| `GenericPath` | `Recoverable` | Whether it fails depends on the type it wraps | Its own `recover`, `recoverWith` and `mapError`, which throw `UnsupportedOperationException` unless it was built with a `MonadError` |
+
+---
+
+## The Hierarchy {#the-hierarchy}
+
+<!-- source: Vladimir Nabokov to his students, quoted in John Updike's introduction to Lectures on Literature (1980); wording checked in the Christian Science Monitor's review, 12 January 1981 -->
+> *"Caress the details, the divine details."*
 >
-> — Vladimir Nabokov
+> — Vladimir Nabokov, *Lectures on Literature* (introduction)
 
 Nabokov was speaking of prose, but the principle applies to API design. The
 Effect Path API doesn't give every Path type every operation. Instead, it
 builds a hierarchy of **capabilities**, interfaces that add specific powers
 to types that genuinely possess them. A `MaybePath` can recover from absence;
 an `IdPath` cannot fail in the first place, so recovery would be meaningless.
-The type system prevents you from reaching for tools that don't apply.
-
-This isn't bureaucratic fastidiousness. It's how the library stays honest
-about what each type can do.
-
-~~~admonish info title="What You'll Learn"
-- The capability interface hierarchy: Composable, Combinable, Chainable, Recoverable, Effectful, Accumulating and Deferred
-- How each capability maps to functional programming concepts (Functor, Applicative, Monad, MonadError)
-- Which operations each capability provides
-- Which Path types implement which capabilities, and which wait until you run them
-- How the family parameter lets the compiler check what each chained step returns
-- Why the layering matters for code that composes correctly
-~~~
-
----
-
-## The Hierarchy
 
 ```mermaid
 flowchart TD
     accTitle: The capability hierarchy
-    accDescr: Composable is the root. Combinable extends Composable, and Chainable extends Combinable. Recoverable and Effectful extend Chainable. Accumulating and Deferred extend Composable directly.
-    COMP["Composable<br/>(Functor)<br/>map, peek"]
-    COMB["Combinable<br/>(Applicative)<br/>zipWith"]
-    CHAIN["Chainable<br/>(Monad)<br/>via, flatMap, then"]
-    REC["Recoverable<br/>(MonadError)<br/>recover, recoverWith,<br/>orElse, mapError"]
-    EFF["Effectful<br/>(IO)<br/>unsafeRun, runSafe,<br/>handleError, guarantee"]
-    ACC["Accumulating<br/>(Validated)<br/>zipWithAccum,<br/>andAlso"]
-    DEF["Deferred<br/>a marker,<br/>no methods"]
-
-    COMP --> COMB --> CHAIN
-    CHAIN --> REC
-    CHAIN --> EFF
-    COMP --> ACC
-    COMP --> DEF
-
+    accDescr: Composable extends no other capability. Combinable extends Composable. Chainable extends Combinable. Recoverable extends Chainable. Effectful extends Chainable. Accumulating extends Composable. Deferred extends Composable. Each box also lists the methods its capability adds.
+    Composable["Composable<br/>(Functor)<br/>map, peek"]
+    Combinable["Combinable<br/>(Applicative)<br/>zipWith"]
+    Chainable["Chainable<br/>(Monad)<br/>via, flatMap,<br/>then"]
+    Recoverable["Recoverable<br/>(MonadError)<br/>recover, recoverWith,<br/>orElse, mapError"]
+    Effectful["Effectful<br/>(IO)<br/>unsafeRun, runSafe,<br/>handleError, handleErrorWith,<br/>guarantee"]
+    Accumulating["Accumulating<br/>(Validated)<br/>zipWithAccum, zipWith3Accum,<br/>andAlso, andThen"]
+    Deferred["Deferred<br/>(a marker,<br/>no methods)"]
+    Composable --> Combinable
+    Combinable --> Chainable
+    Chainable --> Recoverable
+    Chainable --> Effectful
+    Composable --> Accumulating
+    Composable --> Deferred
     classDef capability fill:#8caaee,stroke:#1e66f5,color:#232634
-    class COMP,COMB,CHAIN,REC,EFF,ACC,DEF capability
+    class Composable,Combinable,Chainable,Recoverable,Effectful,Accumulating,Deferred capability
 ```
 
 Each arrow points from a capability to one that extends it. A `Chainable` type
@@ -14819,9 +14591,8 @@ extend `Composable` alone: collecting every error needs no chaining, and
 Every capability except `Composable` and `Combinable` is sealed, so only the
 library's Path types implement it.
 
-This isn't arbitrary taxonomy. It's how you avoid calling `recover()` on a
-type that never fails, or `unsafeRun()` on a type with no side effects to run.
-The compiler catches category errors before they become runtime surprises.
+A call to `recover()` on a type that never fails, or to `unsafeRun()` on a
+type with nothing to run, does not compile.
 
 ---
 
@@ -14929,20 +14700,11 @@ The function passed to `map` only runs if there's a value to transform.
 Failures, absences, and pending effects pass through unchanged. This is why
 you don't need defensive null checks inside `map`; the structure handles it.
 
-### The Functor Laws
-
-All Path types satisfy these laws, which is what makes composition predictable:
-
-1. **Identity:** `path.map(x -> x)` equals `path`
-2. **Composition:** `path.map(f).map(g)` equals `path.map(f.andThen(g))`
-
-The first law says mapping with the identity function changes nothing. The
-second says you can fuse consecutive maps into one. These aren't aspirational
-guidelines; they're guarantees the implementation must honour.
+[The functor laws](../functional/functor.md#two-laws) say when two `map` calls in a row can become one. A function that gives `null` breaks that on a `MaybePath`, where the first `map` ends in `Nothing`.
 
 ---
 
-## Combinable (Applicative)
+## Combinable (Applicative) {#combinable-applicative}
 
 **What it means:** You can merge the results of independent computations.
 
@@ -15035,18 +14797,11 @@ IOPath<Unit> workflow =
         .then(() -> Path.ioRunnable(() -> process()));
 ```
 
-### The Monad Laws
-
-1. **Left Identity:** `Path.just(a).via(f)` equals `f.apply(a)`
-2. **Right Identity:** `path.via(Path::just)` equals `path`
-3. **Associativity:** `path.via(f).via(g)` equals `path.via(x -> f.apply(x).via(g))`
-
-These ensure that chaining behaves predictably regardless of how you group
-operations. Refactoring a chain into helper methods won't change its behaviour.
+[The monad laws](../functional/monad.md#three-laws) are why part of a chain can move into a helper method and give the same answer. [Laws and Where HKJ Bends Them](../hkts/laws.md#where-an-instance-bends-a-law) lists the types that bend one.
 
 ---
 
-## Recoverable (MonadError)
+## Recoverable (MonadError) {#recoverable-monaderror}
 
 **What it means:** You can handle failures and potentially continue on the
 success track.
@@ -15075,8 +14830,8 @@ MaybePath<User> user = Path.maybe(lookupUser(id))
 
 // EitherPath: "error" is a typed value
 EitherPath<ConfigError, Config> config = Path.either(loadConfig())
-    .recover(error -> Config.defaults())
-    .mapError(e -> new ConfigError("Load failed", e));
+    .mapError(e -> new ConfigError("Load failed", e))
+    .recover(error -> Config.defaults());
 
 // TryPath: "error" is an exception
 TryPath<Integer> parsed = Path.tryOf(() -> Integer.parseInt(rawAge))
@@ -15094,7 +14849,7 @@ which tells you something about the general state of affairs in software.
 
 ---
 
-## Effectful (IO)
+## Effectful (IO) {#effectful-io}
 
 **What it means:** The Path runs side effects when you ask it to, and can
 recover from any `Throwable` they throw.
@@ -15146,10 +14901,13 @@ public static <A> Effectful<?, A> safeOrDefault(Effectful<?, A> effect, A fallba
     return effect.handleError(t -> fallback);
 }
 
-IOPath<Data> withCleanup = Path.io(() -> acquireResource())
-    .via(resource -> Path.io(() -> useResource(resource)))
-    .guarantee(() -> releaseResource());
+IOPath<String> contents = Path.io(() -> contentsOf(path))
+    .guarantee(() -> log.info("Finished reading"));  // after a success or a failure
 ```
+
+A `guarantee` is not given the value, so it cannot close a resource the Path opened. Use [`bracket`](path_io.md#resource-management) for that.
+
+`withRetry`, `withTimeout` and `parZipWith` are on `IOPath` and `VTaskPath` themselves, and not on the capability. [Resilience Patterns](../resilience/ch_intro.md) covers the first two.
 
 `handleErrorWith` accepts any `Effectful<?, A>` from its recovery function, so an
 `IOPath` can recover into a `VTaskPath` fallback (or vice versa); the returned
@@ -15163,7 +14921,7 @@ not scattered throughout.
 
 ---
 
-## Accumulating (Validated)
+## Accumulating (Validated) {#accumulating-validated}
 
 **What it means:** You can combine independent computations while collecting
 *all* errors, not just the first.
@@ -15230,9 +14988,8 @@ the Path is run.
 
 `Deferred<A>` extends `Composable<A>` and declares no methods. It is a marker
 the [HKJ checker](../tooling/compile_checks.md) reads to tell a deferred Path
-from an eager one. These Paths are deferred: `IOPath`, `VTaskPath`,
-`VResultPath`, `VStreamPath`, `LazyPath`, `ReaderPath`, `WithStatePath`,
-`StreamPath`, `TrampolinePath`, `FreePath` and `FreeApPath`.
+from an eager one. The last column of [the capability table](#which-capabilities-each-path-type-has)
+marks the deferred Paths.
 
 Most of the other Paths, such as `MaybePath`, `EitherPath` and `ListPath`, are
 eager. They hold a value that already exists, so `map` and `via` run their
@@ -15332,74 +15089,6 @@ Have the helper take a functional interface whose method declares
 `ThrowingCallable`, or put `@SuppressWarnings("discarded-effect")` on the
 enclosing test method.
 
----
-
-## Which Capabilities Each Path Type Has
-
-Every Path is `Composable` and `Combinable`, and every Path but `FreeApPath` is
-`Chainable`. The rest vary:
-
-| Path | Recoverable | Effectful | Accumulating | Deferred |
-|------|:-----------:|:---------:|:------------:|:--------:|
-| `MaybePath` | ✓ | · | · | · |
-| `EitherPath` | ✓ | · | · | · |
-| `TryPath` | ✓ | · | · | · |
-| `ValidationPath` | ✓ | · | ✓ | · |
-| `EitherOrBothPath` | ✓ | · | ✓ | · |
-| `IOPath` | · | ✓ | · | ✓ |
-| `VTaskPath` | · | ✓ | · | ✓ |
-| `VResultPath` | ✓ | · | · | ✓ |
-| `CompletableFuturePath` | ✓ | · | · | · |
-| `IdPath` | · | · | · | · |
-| `OptionalPath` | · | · | · | · |
-| `LazyPath` | · | · | · | ✓ |
-| `ReaderPath` | · | · | · | ✓ |
-| `WithStatePath` | · | · | · | ✓ |
-| `WriterPath` | · | · | · | · |
-| `ListPath` | · | · | · | · |
-| `NonDetPath` | · | · | · | · |
-| `StreamPath` | · | · | · | ✓ |
-| `VStreamPath` | · | · | · | ✓ |
-| `TrampolinePath` | · | · | · | ✓ |
-| `FreePath` | · | · | · | ✓ |
-| `FreeApPath` | · | · | · | ✓ |
-| `GenericPath` | · | · | · | · |
-
-Where a Path lacks a capability you might expect, it has a reason and a way
-round:
-
-| Path | Lacks | Because | Instead |
-|------|-------|---------|---------|
-| `IdPath` | `Recoverable` | It cannot fail | Nothing to recover from |
-| `IOPath`, `VTaskPath` | `Recoverable` | Their failure is any `Throwable` | `Effectful`'s `handleError` and `handleErrorWith`; `VTaskPath` also has `mapError` and `catching` |
-| `OptionalPath` | `Recoverable` | An empty value is not an error | `orElsePath` |
-| `FreeApPath` | `Chainable` | Its steps are independent | `zipWith` |
-| `GenericPath` | `Recoverable` | Whether it fails depends on the type it wraps | Its own `recover`, `recoverWith` and `mapError`, which throw `UnsupportedOperationException` unless it was built with a `MonadError` |
-
-These aren't omissions; they're the type system being honest
-about what makes sense.
-
----
-
-## Summary
-
-| Capability | What It Adds | Key Operations |
-|------------|--------------|----------------|
-| **Composable** | Transform values | `map`, `peek` |
-| **Combinable** | Merge independent work | `zipWith` |
-| **Chainable** | Sequence dependent work | `via`, `flatMap`, `then` |
-| **Recoverable** | Handle failure | `recover`, `recoverWith`, `mapError`, `orElse` |
-| **Effectful** | Run side effects, recover from any `Throwable` | `unsafeRun`, `runSafe`, `handleError`, `guarantee` |
-| **Accumulating** | Collect all errors | `zipWithAccum`, `andAlso` |
-| **Deferred** | Wait until run | None: a marker |
-
-The hierarchy is designed so you can write code at the appropriate level of
-abstraction. If `map` suffices, use `map`. Reach for `via` only when you need
-sequencing. The capabilities tell you what's available; the types ensure you
-don't ask for more than a Path can deliver.
-
-Continue to [Path Types](path_types.md) for detailed coverage of each type.
-
 ~~~admonish tip title="See Also"
 - [Functor](../functional/functor.md) - The type class behind Composable
 - [Applicative](../functional/applicative.md) - The type class behind Combinable
@@ -15421,868 +15110,414 @@ Continue to [Path Types](path_types.md) for detailed coverage of each type.
 
 # Type Conversions
 
-> *"The system was invisible, as they had intended, until you looked."*
+_Look up the call that takes one Path type to another, and what it drops or runs on the way._
+
+## Every conversion {#conversion-overview}
+
+The table lists every `to…` and `lift…` method that gives another Path type, grouped by the Path you start from. An argument supplies what the target needs and the source lacks, such as the error an empty value stands for, or a [semigroup](../functional/semigroup_and_monoid.md) to combine errors. Where the source is [deferred](capabilities.md#deferred) and the target is not, the conversion runs the source at the call.
+
+| To | Call | Note |
+|---|---|---|
+| **From `MaybePath`** | | |
+| `EitherPath` | `toEitherPath(error)` | |
+| `EitherPath` | `toEitherPath(() -> error)` | Builds the error only when empty |
+| `TryPath` | `toTryPath(() -> exception)` | |
+| `ValidationPath` | `toValidationPath(error, semigroup)` | |
+| `ValidationPath` | `toValidationPathGet(() -> error, semigroup)` | Builds the error only when empty |
+| `OptionalPath` | `toOptionalPath()` | |
+| `IdPath` | `toIdPath(() -> exception)` | Throws the exception at the call when empty |
+| `IOPath` | `liftIO()` | An `IOPath` of the `Maybe` |
+| `CompletableFuturePath` | `liftFuture()` | A completed future of the `Maybe` |
+| **From `EitherPath`** | | |
+| `MaybePath` | `toMaybePath()` | Drops the error |
+| `OptionalPath` | `toOptionalPath()` | Drops the error |
+| `TryPath` | `toTryPath(error -> exception)` | |
+| `ValidationPath` | `toValidationPath(semigroup)` | |
+| `IOPath` | `liftIO()` | An `IOPath` of the `Either` |
+| `CompletableFuturePath` | `liftFuture()` | A completed future of the `Either` |
+| **From `TryPath`** | | |
+| `EitherPath` | `toEitherPath(exception -> error)` | Drops the exception, unless your error holds it |
+| `ValidationPath` | `toValidationPath(exception -> error, semigroup)` | Drops the exception, unless your error holds it |
+| `MaybePath` | `toMaybePath()` | Drops the exception |
+| `OptionalPath` | `toOptionalPath()` | Drops the exception |
+| **From `ValidationPath`** | | |
+| `EitherPath` | `toEitherPath()` | |
+| `TryPath` | `toTryPath(error -> exception)` | |
+| `MaybePath` | `toMaybePath()` | Drops the errors |
+| `OptionalPath` | `toOptionalPath()` | Drops the errors |
+| **From `EitherOrBothPath`** | | |
+| `EitherPath` | `toEitherPathDroppingWarnings()` | Drops the warnings: a success with warnings becomes a `Right` |
+| `EitherPath` | `toEitherPathFailingOnWarnings()` | Fails on warnings: a success with warnings becomes a `Left` |
+| `ValidationPath` | `toValidationPath()` | Drops the warnings |
+| `TryPath` | `toTryPath(error -> exception)` | Drops the warnings |
+| `MaybePath` | `toMaybePath()` | Drops the error and the warnings |
+| `OptionalPath` | `toOptionalPath()` | Drops the error and the warnings |
+| **From `OptionalPath`** | | |
+| `MaybePath` | `toMaybePath()` | |
+| `EitherPath` | `toEitherPath(error)` | |
+| `EitherPath` | `toEitherPath(() -> error)` | Builds the error only when empty |
+| `ValidationPath` | `toValidationPath(error, semigroup)` | |
+| `ValidationPath` | `toValidationPathGet(() -> error, semigroup)` | Builds the error only when empty |
+| **From `IdPath`** | | |
+| `MaybePath` | `toMaybePath()` | |
+| `EitherPath` | `toEitherPath()` | Always a `Right` |
+| **From `IOPath`** | | |
+| `TryPath` | `toTryPath()` | Runs the IO at the call |
+| **From `VTaskPath`** | | |
+| `TryPath` | `toTryPath()` | Runs the task at the call |
+| `IOPath` | `toIOPath()` | Stays deferred |
+| **From `VResultPath`** | | |
+| `EitherPath` | `toEitherPath()` | Runs the task at the call, blocking until it ends; throws if the task throws |
+| `VTaskPath` | `toVTaskPath(error -> exception)` | Stays deferred |
+| **From `CompletableFuturePath`** | | |
+| `TryPath` | `toTryPath()` | Waits for the future at the call |
+| `EitherPath` | `toEitherPath()` | Waits for the future at the call; the error is the `Exception` |
+| `MaybePath` | `toMaybePath()` | Waits for the future at the call, and drops a failure |
+| `IOPath` | `toIOPath()` | Waits for the future when the IO runs |
+| **From `LazyPath`** | | |
+| `TryPath` | `toTryPath()` | Forces the value at the call. An exception becomes a `Failure` |
+| `MaybePath` | `toMaybePath()` | Forces the value at the call, and throws any exception from it |
+| `IdPath` | `toIdPath()` | Forces the value at the call, and throws any exception from it |
+| `IOPath` | `toIOPath()` | Stays deferred |
+| **From `ReaderPath`** | | |
+| `MaybePath` | `toMaybePath(environment)` | Runs the Reader at the call |
+| `IdPath` | `toIdPath(environment)` | Runs the Reader at the call |
+| `IOPath` | `toIOPath(environment)` | Stays deferred |
+| **From `WithStatePath`** | | |
+| `MaybePath` | `toMaybePath(initialState)` | Runs the state function at the call, and drops the final state |
+| `IdPath` | `toIdPath(initialState)` | Runs the state function at the call, and drops the final state |
+| `IOPath` | `toIOPath(initialState)` | Stays deferred, and drops the final state |
+| **From `WriterPath`** | | |
+| `MaybePath` | `toMaybePath()` | Drops the log |
+| `EitherPath` | `toEitherPath()` | Drops the log |
+| `IdPath` | `toIdPath()` | Drops the log |
+| `IOPath` | `toIOPath()` | Drops the log |
+| **From `ListPath`** | | |
+| `MaybePath` | `toMaybePath()` | Keeps the first element |
+| `StreamPath` | `toStreamPath()` | |
+| `NonDetPath` | `toNonDetPath()` | |
+| `IOPath` | `toIOPath()` | An `IOPath` of the list |
+| **From `NonDetPath`** | | |
+| `MaybePath` | `toMaybePath()` | Keeps the first element |
+| `ListPath` | `toListPath()` | |
+| `StreamPath` | `toStreamPath()` | |
+| `IOPath` | `toIOPath()` | An `IOPath` of the list |
+| **From `StreamPath`** | | |
+| `MaybePath` | `toMaybePath()` | Runs the stream to its first element at the call |
+| `ListPath` | `toListPath()` | Runs the stream at the call |
+| `NonDetPath` | `toNonDetPath()` | Runs the stream at the call |
+| `IOPath` | `toIOPath()` | Stays deferred: an `IOPath` of the list |
+| **From `VStreamPath`** | | |
+| `VTaskPath` | `toList()` | Stays deferred: a `VTaskPath` of the list |
+| `StreamPath` | `toStreamPath()` | Runs the stream at the call |
+| `ListPath` | `toListPath()` | Runs the stream at the call |
+| `NonDetPath` | `toNonDetPath()` | Runs the stream at the call |
+| **From `TrampolinePath`** | | |
+| `IOPath` | `toIOPath()` | Stays deferred |
+| `LazyPath` | `toLazyPath()` | Stays deferred |
+| **From `GenericPath`** | | |
+| `MaybePath` | `toMaybePath(narrower)` | `narrower` reads the wrapped `Kind` as a `Maybe` |
+| `EitherPath` | `toEitherPath(narrower)` | `narrower` reads the wrapped `Kind` as an `Either` |
+
+Some other methods give another Path type as part of their own job:
+
+- **`mapError`** on a `MaybePath`, a `TryPath` or a `CompletableFuturePath`, as [Capability Interfaces](capabilities.md#recoverable-monaderror) shows.
+- **`focus`** on an `IdPath` gives a `MaybePath` when the focus may be missing.
+- **A method that ends a `VStreamPath`**, such as `count`, `fold` or `find`, gives a [`VTaskPath`](path_vstream.md) of the answer.
+- **`deferIO`**, a static method of `MaybePath` and of `EitherPath`, takes a supplier of a `Maybe` or an `Either` and gives an `IOPath` of it.
+- **`foldMap`** on a `FreePath` or a `FreeApPath` gives a `GenericPath` of the target monad, as [Effect Handlers](effect_handlers.md) shows. These two have no conversions of their own.
+
+No `to…` method gives a `VResultPath`. [EitherPath or VTaskPath → VResultPath](#to-a-vresultpath) shows how to make one.
+
+To make a Path from a plain value, see [Creating Paths](path_types.md#creating-paths), and the Creation section of the Path's own page. To take the value out again, see [Leaving the railway](effect_path_overview.md#leaving-the-railway).
+
+---
+
+## Conversions worth a second look {#conversions-worth-a-second-look}
+
+<!-- source: Lost in Translation (2003), written and directed by Sofia Coppola: Bob Harris at the whisky commercial; wording checked in two transcripts -->
+> *"Is that everything? It seemed like he said quite a bit more than that."*
 >
-> — Don DeLillo, *Underworld*
+> — Bob Harris, *Lost in Translation*
 
-DeLillo's observation captures the nature of type conversions in effect-oriented
-code. The conversions exist invisibly, implicit in how the types relate to each
-other. But once you see the system (the natural transformations between `Maybe`
-and `Either`, the bridges from `Try` to `Validation`), the invisible becomes
-navigable.
+Bob Harris has just heard a long speech from the director, and his interpreter passed it on as "Right side. And with intensity." A conversion can leave things out too. Most do what their row says. The ones in this section hide something: which overload the compiler picks, when work runs, what is dropped, or what is thrown. The examples come from an order service, and use these imports:
 
-This chapter makes that system visible.
+<!-- verify -->
+```java
+import org.higherkindedj.hkt.Semigroup;
+import org.higherkindedj.hkt.Semigroups;
+import org.higherkindedj.hkt.effect.EitherPath;
+import org.higherkindedj.hkt.effect.IOPath;
+import org.higherkindedj.hkt.effect.IdPath;
+import org.higherkindedj.hkt.effect.Path;
+import org.higherkindedj.hkt.effect.TryPath;
+import org.higherkindedj.hkt.effect.VResultPath;
+import org.higherkindedj.hkt.effect.VTaskPath;
+import org.higherkindedj.hkt.effect.ValidationPath;
+import org.higherkindedj.hkt.either.Either;
+import org.higherkindedj.hkt.nonemptylist.NonEmptyList;
+import org.higherkindedj.hkt.trymonad.Try;
+import org.higherkindedj.hkt.validated.FieldError;
+```
 
-~~~admonish info title="What You'll Learn"
-- Converting between Path types: `MaybePath` ↔ `EitherPath` ↔ `TryPath` ↔ `ValidationPath`
-- Converting to and from `IdPath`, `OptionalPath`, and `GenericPath`
-- Lifting values into Path types with factory methods
-- Terminal operations for extracting results
-- Best practices for conversion at service boundaries
+### MaybePath → EitherPath {#maybepath--eitherpath}
+
+`toEitherPath` turns an empty `MaybePath` into an error you choose. Pass the error, or a supplier of it:
+
+```java
+  static EitherPath<OrderError, Order> find(JpaOrders orders, UUID id) {
+    return Path.maybe(orders.findById(id)).toEitherPath(OrderError.notFound(id));
+  }
+
+  // The supplier runs only when no order was found. Without <OrderError>, javac would
+  // take the lambda's NotFound as the chain's error type
+  static EitherPath<OrderError, String> customerOf(JpaOrders orders, UUID id) {
+    return Path.maybe(orders.findById(id))
+        .<OrderError>toEitherPath(() -> new OrderError.NotFound(id))
+        .map(order -> order.customer().name());
+  }
+
+```
+
+```java
+    Either<OrderError, String> ada = customerOf(orders, PLACED).run();
+    // Right(Ada)
+    Either<OrderError, String> nobody = customerOf(orders, UNKNOWN).run();
+    // Left(NotFound[orderId=00000000-0000-0000-0000-000000000009])
+```
+
+The argument decides which overload runs:
+
+| You pass | What happens |
+|---|---|
+| A value | The error is built at the call, needed or not |
+| A lambda, a method reference, or anything else of type `Supplier` | The error is built only when the `MaybePath` is empty |
+| A lambda with no parameters, for an error that is itself a functional interface | javac takes it for a `Supplier` and rejects it. Name the error type: `path.<MyError>toEitherPath(() -> "boom")` |
+| `null` | A `NullPointerException`. For a bare `null` it reads `errorSupplier must not be null` |
+| A supplier that gives `null` | A `NullPointerException` when the `MaybePath` is empty, and nothing otherwise |
+
+Pass a supplier when building the error takes work, such as formatting a message or capturing a stack trace. For a plain record, the value reads better. Where the caller needs no detail, pass `Unit.INSTANCE` as the error, never `null`.
+
+### TryPath → EitherPath {#trypath--eitherpath}
+
+`toEitherPath` takes a function from the exception to your error. The exception and its stack trace are then lost, so `peekFailure` hands the exception to a log first:
+
+```java
+  static EitherPath<String, BigDecimal> quote(
+      Courier courier, Order order, Consumer<Throwable> log) {
+    return Path.tryPath(Try.attempt(() -> courier.quote(order)))
+        .peekFailure(log)
+        .toEitherPath(Throwable::toString);
+  }
+
+```
+
+```java
+    Either<String, BigDecimal> quoted = quote(StubCourier.quoting(), order, log).run();
+    // Right(3.50)
+    Either<String, BigDecimal> unreachable = quote(StubCourier.down(), order, log).run();
+    // Left(java.io.IOException: courier unreachable)
+```
+
+The function must not give null, because a `Left` always holds an error. `Throwable::getMessage` gives null for an exception built without a message, and `Throwable::toString` never does.
+
+### IOPath → TryPath {#iopath--trypath}
+
+`toTryPath()` runs the IO at the call, and the `TryPath` holds the answer. To stay deferred, keep the `IOPath` and call `runSafe()` at the edge, which gives a `Try` each time it is called:
+
+```java
+    IOPath<BigDecimal> quote =
+        Path.ioCallable(
+            () -> {
+              asked.incrementAndGet();
+              return StubCourier.quoting().quote(order(PLACED));
+            });
+    assertThat(asked).hasValue(0); // the courier has not been asked
+
+    TryPath<BigDecimal> outcome = quote.toTryPath();
+    assertThat(asked).hasValue(1); // the conversion asked it
+
+    outcome.map(BigDecimal::negate).run();
+    assertThat(asked).hasValue(1); // the TryPath holds the answer, and asks no more
+
+    Try<BigDecimal> again = quote.runSafe();
+    assertThat(asked).hasValue(2); // the IOPath asks each time it is run
+```
+
+`VTaskPath`, `CompletableFuturePath` and `VResultPath` run or wait at the call in the same way, as their rows say.
+
+### EitherPath ↔ ValidationPath {#eitherpath--validationpath}
+
+Convert to a `ValidationPath` to combine independent checks and keep every error. Convert back to an `EitherPath` when the next step needs the value, so that the first failure ends the chain:
+
+```java
+  static EitherPath<String, String> sku(String raw) {
+    return raw.isBlank() ? Path.left("an item code is required") : Path.right(raw);
+  }
+
+  static EitherPath<String, Integer> quantity(int raw) {
+    return raw < 1 ? Path.left("the quantity must be at least 1") : Path.right(raw);
+  }
+
+  // The Semigroup says how two errors become one
+  static final Semigroup<String> JOINED = Semigroups.string("; ");
+
+  static ValidationPath<String, LineItem> line(String sku, int quantity, BigDecimal price) {
+    return sku(sku)
+        .toValidationPath(JOINED)
+        .zipWithAccum(
+            quantity(quantity).toValidationPath(JOINED),
+            (checkedSku, checkedQuantity) -> new LineItem(checkedSku, checkedQuantity, price));
+  }
+
+  // The next step needs the line, so convert back to chain it
+  static EitherPath<String, BigDecimal> lineTotal(String sku, int quantity, BigDecimal price) {
+    return line(sku, quantity, price).toEitherPath().via(ConversionsBook::total);
+  }
+
+```
+
+```java
+    Either<String, BigDecimal> twoLamps = lineTotal("LAMP", 2, price).run();
+    // Right(80.00)
+    Either<String, BigDecimal> bothWrong = lineTotal(" ", 0, price).run();
+    // Left(an item code is required; the quantity must be at least 1)
+```
+
+A typed error, such as `OrderError`, has no way to join another. Put each error in a list first, and let the lists join:
+
+```java
+  static ValidationPath<NonEmptyList<OrderError>, Order> findChecked(JpaOrders orders, UUID id) {
+    return find(orders, id)
+        .mapError(NonEmptyList::of) // a list of this one error
+        .toValidationPath(NonEmptyList.semigroup()); // joins two lists
+  }
+
+  static ValidationPath<NonEmptyList<OrderError>, List<Order>> pair(
+      JpaOrders orders, UUID one, UUID other) {
+    return findChecked(orders, one)
+        .zipWithAccum(findChecked(orders, other), (first, second) -> List.of(first, second));
+  }
+
+```
+
+A new check is better written as a `ValidationPath` from the start, with each error under its field, as the [ValidationPath](path_validation.md) page does.
+
+### MaybePath → ValidationPath {#maybepath--validationpath}
+
+`toValidationPath` takes the error, and the `Semigroup` that joins it to the errors of other checks:
+
+```java
+  static ValidationPath<NonEmptyList<FieldError>, Order> checked(JpaOrders orders, UUID id) {
+    return Path.maybe(orders.findById(id))
+        .toValidationPath(
+            NonEmptyList.of(FieldError.of("no such order")), // the error, if it is empty
+            NonEmptyList.semigroup()); // joins two lists of errors, and drops none
+  }
+
+```
+
+`toValidationPathGet` takes a supplier of the error instead, and calls it only when there is nothing. It has its own name because, with a `Semigroup` as the second argument, javac could not tell which overload a lambda meant. `OptionalPath` has both methods too.
+
+### MaybePath → IdPath {#maybepath--idpath}
+
+An `IdPath` always holds a value, so it cannot stand for an empty `MaybePath`. `toIdPath` takes a supplier of the unchecked exception to throw. It does not take a default value:
+
+```java
+    IdPath<Order> held = found.toIdPath(() -> new NoSuchElementException("no such order"));
+
+    assertThatThrownBy(() -> missing.toIdPath(() -> new NoSuchElementException("no such order")))
+        .isInstanceOf(NoSuchElementException.class)
+        .hasMessage("no such order");
+```
+
+To use a default instead, take the value out first: `Path.id(maybe.getOrElse(fallback))`.
+
+### EitherPath or VTaskPath → VResultPath {#to-a-vresultpath}
+
+Make a `VResultPath` from what the other Path holds. `catching` turns an exception from the task into an error, so the result has a typed error:
+
+```java
+  static VResultPath<OrderError, Order> fromEither(EitherPath<OrderError, Order> found) {
+    return Path.vresultEither(found.run());
+  }
+
+  // Still deferred: the task runs when the VResultPath does
+  static VResultPath<String, BigDecimal> fromTask(VTaskPath<BigDecimal> quote) {
+    return Path.vresult(quote.catching(Throwable::toString).run());
+  }
+
+```
+
+---
+
+## One chain from three kinds of failure {#conversion-chains}
+
+A service method often starts from three kinds of failure: an `Optional` with nothing in it, a call that throws, and another service's `Either`. Convert each to an `EitherPath` as it arrives, and the rest of the chain has one error type:
+
+```java
+  static EitherPath<OrderError, PaymentReceipt> pay(
+      JpaOrders orders, PaymentGateway gateway, UUID id, Consumer<Throwable> log) {
+    return Path.maybe(orders.findById(id))
+        .toEitherPath(OrderError.notFound(id))
+        .via(order -> charge(gateway, order, goods(order), log));
+  }
+
+  // The TryPath holds a throw, and the answer inside it is the gateway's own Either
+  static EitherPath<OrderError, PaymentReceipt> charge(
+      PaymentGateway gateway, Order order, BigDecimal amount, Consumer<Throwable> log) {
+    return Path.tryOf(() -> gateway.charge(order, amount))
+        .peekFailure(log)
+        .toEitherPath(thrown -> CheckoutError.paymentUnavailable(order.id()))
+        .via(
+            answer ->
+                Path.either(answer)
+                    .mapError(
+                        refused -> CheckoutError.paymentDeclined(order.id(), refused.code())));
+  }
+
+```
+
+```java
+    Either<OrderError, PaymentReceipt> refused =
+        pay(orders, StubGateway.declining("card_expired"), PLACED, log).run();
+    // Left(PaymentDeclined[orderId=00000000-0000-0000-0000-000000000001, code=card_expired])
+```
+
+`goods(order)` adds up the order's lines. It is worked out before the `TryPath` starts, so a mistake in it is thrown, and is not reported as a payment that failed. `CheckoutError` is a part of `OrderError`, and its factories return `OrderError`. A factory that returned its own type would narrow the chain, as [a chain typed on one variant](compiler_errors.md#a-chain-typed-on-one-variant) shows.
+
+---
+
+## Convert at boundaries {#convert-at-boundaries}
+
+Convert once, where a value enters the layer that needs the new type, as `find` does under [MaybePath → EitherPath](#maybepath--eitherpath). This version converts to an `EitherPath`, back to a `MaybePath`, and to an `EitherPath` again, for the same answer:
+
+```java
+  // The mistake: the first error is dropped, and an equal one is built again
+  static EitherPath<OrderError, Order> findTheLongWayRound(JpaOrders orders, UUID id) {
+    return Path.maybe(orders.findById(id))
+        .toEitherPath(OrderError.notFound(id))
+        .toMaybePath()
+        .toEitherPath(OrderError.notFound(id));
+  }
+
+```
+
+Each layer has the type that suits its caller:
+
+| Layer | Gives | Because |
+|---|---|---|
+| Repository | `Optional<Order>` | Nothing found is an ordinary answer, and only the caller knows what it means |
+| Service | `EitherPath<OrderError, Order>` | The caller must know which rule refused, as a value it can switch on |
+| Edge | a response with a status | The Spring Boot starter writes a `Right` as the body and gives each `OrderError` its status, as [the capstone's Spring section](capstone.md#spring-boundary) shows |
+
+~~~admonish example title="See Example Code"
+**The code on this page is [ConversionsBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/conversions/ConversionsBook.java) and its [ConversionsBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/conversions/ConversionsBookTest.java).** A test compares the table with the library's own methods.
 ~~~
-
-## Conversion Overview
-
-The table lists every conversion from one Path type to another, by the Path you
-start from. An argument supplies what the target needs and the source lacks.
-That is the error for an empty value, the exception for a typed error, a
-semigroup to accumulate errors, or the environment or starting state to run with. Where the
-source is [deferred](capabilities.md#deferred) and the target is not, the
-conversion runs the source at the call.
-
-| From | To | Call | Note |
-|------|----|------|------|
-| `MaybePath` | `EitherPath` | `toEitherPath(error)` |  |
-| `MaybePath` | `EitherPath` | `toEitherPath(() -> error)` | Builds the error only when empty |
-| `MaybePath` | `TryPath` | `toTryPath(() -> exception)` |  |
-| `MaybePath` | `ValidationPath` | `toValidationPath(error, semigroup)` |  |
-| `MaybePath` | `ValidationPath` | `toValidationPathGet(() -> error, semigroup)` | Builds the error only when empty |
-| `MaybePath` | `OptionalPath` | `toOptionalPath()` |  |
-| `MaybePath` | `IdPath` | `toIdPath(() -> exception)` | Throws the exception at the call when empty |
-| `MaybePath` | `IOPath` | `liftIO()` | An `IOPath` of the `Maybe` |
-| `MaybePath` | `CompletableFuturePath` | `liftFuture()` | A completed future of the `Maybe` |
-| `EitherPath` | `MaybePath` | `toMaybePath()` | Drops the error |
-| `EitherPath` | `OptionalPath` | `toOptionalPath()` | Drops the error |
-| `EitherPath` | `TryPath` | `toTryPath(error -> exception)` |  |
-| `EitherPath` | `ValidationPath` | `toValidationPath(semigroup)` |  |
-| `EitherPath` | `IOPath` | `liftIO()` | An `IOPath` of the `Either` |
-| `EitherPath` | `CompletableFuturePath` | `liftFuture()` | A completed future of the `Either` |
-| `TryPath` | `EitherPath` | `toEitherPath(exception -> error)` |  |
-| `TryPath` | `ValidationPath` | `toValidationPath(exception -> error, semigroup)` |  |
-| `TryPath` | `MaybePath` | `toMaybePath()` | Drops the exception |
-| `TryPath` | `OptionalPath` | `toOptionalPath()` | Drops the exception |
-| `ValidationPath` | `EitherPath` | `toEitherPath()` |  |
-| `ValidationPath` | `TryPath` | `toTryPath(error -> exception)` |  |
-| `ValidationPath` | `MaybePath` | `toMaybePath()` | Drops the errors |
-| `ValidationPath` | `OptionalPath` | `toOptionalPath()` | Drops the errors |
-| `EitherOrBothPath` | `EitherPath` | `toEitherPathDroppingWarnings()` | Drops the warnings: a success with warnings becomes a `Right` |
-| `EitherOrBothPath` | `EitherPath` | `toEitherPathFailingOnWarnings()` | Fails on warnings: a success with warnings becomes a `Left` |
-| `EitherOrBothPath` | `ValidationPath` | `toValidationPath()` | Drops the warnings |
-| `EitherOrBothPath` | `TryPath` | `toTryPath(error -> exception)` | Drops the warnings |
-| `EitherOrBothPath` | `MaybePath` | `toMaybePath()` | Drops the error and the warnings |
-| `EitherOrBothPath` | `OptionalPath` | `toOptionalPath()` | Drops the error and the warnings |
-| `OptionalPath` | `MaybePath` | `toMaybePath()` |  |
-| `OptionalPath` | `EitherPath` | `toEitherPath(error)` |  |
-| `OptionalPath` | `EitherPath` | `toEitherPath(() -> error)` | Builds the error only when empty |
-| `OptionalPath` | `ValidationPath` | `toValidationPath(error, semigroup)` |  |
-| `OptionalPath` | `ValidationPath` | `toValidationPathGet(() -> error, semigroup)` | Builds the error only when empty |
-| `IdPath` | `MaybePath` | `toMaybePath()` |  |
-| `IdPath` | `EitherPath` | `toEitherPath()` | Always a `Right` |
-| `IOPath` | `TryPath` | `toTryPath()` | Runs the IO at the call |
-| `VTaskPath` | `TryPath` | `toTryPath()` | Runs the task at the call |
-| `VTaskPath` | `IOPath` | `toIOPath()` | Stays deferred |
-| `VResultPath` | `EitherPath` | `toEitherPath()` | Runs the task at the call, blocking until it ends |
-| `VResultPath` | `VTaskPath` | `toVTaskPath(error -> exception)` | Stays deferred |
-| `CompletableFuturePath` | `TryPath` | `toTryPath()` | Waits for the future at the call |
-| `CompletableFuturePath` | `EitherPath` | `toEitherPath()` | Waits for the future at the call; the error is the `Exception` |
-| `CompletableFuturePath` | `MaybePath` | `toMaybePath()` | Waits for the future at the call, and drops a failure |
-| `CompletableFuturePath` | `IOPath` | `toIOPath()` | Waits for the future when the IO runs |
-| `LazyPath` | `TryPath` | `toTryPath()` | Forces the value at the call, holding a failure |
-| `LazyPath` | `MaybePath` | `toMaybePath()` | Forces the value at the call, throwing a failure |
-| `LazyPath` | `IdPath` | `toIdPath()` | Forces the value at the call, throwing a failure |
-| `LazyPath` | `IOPath` | `toIOPath()` | Stays deferred |
-| `ReaderPath` | `MaybePath` | `toMaybePath(environment)` | Runs the Reader at the call |
-| `ReaderPath` | `IdPath` | `toIdPath(environment)` | Runs the Reader at the call |
-| `ReaderPath` | `IOPath` | `toIOPath(environment)` | Stays deferred |
-| `WithStatePath` | `MaybePath` | `toMaybePath(initialState)` | Runs it at the call and drops the final state |
-| `WithStatePath` | `IdPath` | `toIdPath(initialState)` | Runs it at the call and drops the final state |
-| `WithStatePath` | `IOPath` | `toIOPath(initialState)` | Stays deferred, and drops the final state |
-| `WriterPath` | `MaybePath` | `toMaybePath()` | Drops the log |
-| `WriterPath` | `EitherPath` | `toEitherPath()` | Drops the log |
-| `WriterPath` | `IdPath` | `toIdPath()` | Drops the log |
-| `WriterPath` | `IOPath` | `toIOPath()` | Drops the log |
-| `ListPath` | `MaybePath` | `toMaybePath()` | Keeps the first element |
-| `ListPath` | `StreamPath` | `toStreamPath()` |  |
-| `ListPath` | `NonDetPath` | `toNonDetPath()` |  |
-| `ListPath` | `IOPath` | `toIOPath()` | An `IOPath` of the list |
-| `NonDetPath` | `MaybePath` | `toMaybePath()` | Keeps the first element |
-| `NonDetPath` | `ListPath` | `toListPath()` |  |
-| `NonDetPath` | `StreamPath` | `toStreamPath()` |  |
-| `NonDetPath` | `IOPath` | `toIOPath()` | An `IOPath` of the list |
-| `StreamPath` | `MaybePath` | `toMaybePath()` | Runs the stream to its first element at the call |
-| `StreamPath` | `ListPath` | `toListPath()` | Runs the stream at the call |
-| `StreamPath` | `NonDetPath` | `toNonDetPath()` | Runs the stream at the call |
-| `StreamPath` | `IOPath` | `toIOPath()` | Stays deferred: an `IOPath` of the list |
-| `VStreamPath` | `VTaskPath` | `toList()` | Stays deferred: a `VTaskPath` of the list |
-| `VStreamPath` | `StreamPath` | `toStreamPath()` | Runs the stream at the call |
-| `VStreamPath` | `ListPath` | `toListPath()` | Runs the stream at the call |
-| `VStreamPath` | `NonDetPath` | `toNonDetPath()` | Runs the stream at the call |
-| `TrampolinePath` | `IOPath` | `toIOPath()` | Stays deferred |
-| `TrampolinePath` | `LazyPath` | `toLazyPath()` | Stays deferred |
-| `GenericPath` | `MaybePath` | `toMaybePath(narrower)` | `narrower` reads the wrapped `Kind` as a `Maybe` |
-| `GenericPath` | `EitherPath` | `toEitherPath(narrower)` | `narrower` reads the wrapped `Kind` as an `Either` |
-
-`mapError` on a `MaybePath`, a `TryPath` or a `CompletableFuturePath` also
-changes the Path type, as [Capability Interfaces](capabilities.md#recoverable-monaderror)
-shows. `FreePath` and `FreeApPath` have no conversions: a program becomes a
-`GenericPath` of the target monad when `foldMap` interprets it, as
-[Effect Handlers](effect_handlers.md) shows.
-
-
----
-
-## MaybePath Conversions
-
-### MaybePath → EitherPath
-
-Convert absence to a typed error:
-
-<!-- verify -->
-```java
-MaybePath<User> maybeUser = Path.maybe(findUser(id));
-
-// Provide error for Nothing case
-EitherPath<String, User> withError =
-    maybeUser.toEitherPath("User not found");
-
-// With lazy error: the supplier runs only on the Nothing branch
-EitherPath<UserError, User> withLazyError =
-    maybeUser.toEitherPath(() -> new UserError("User " + id + " not found"));
-
-// Mid-chain nothing downstream settles E: name it when the supplier builds a subtype
-EitherPath<ServiceError, String> named =
-    maybeUser.<ServiceError>toEitherPath(() -> new ServiceError.UserNotFound()).map(User::name);
-```
-
-~~~admonish tip title="Which of the two overloads runs"
-A lambda, a method reference, or a variable whose type is a `Supplier` picks the deferred overload; every other argument picks the eager one. Reach for the deferred form when building the error is not free - it formats a message, reads a `MessageSource`, or captures a stack trace - because on the `Just` branch the supplier is never called. For a plain record the eager form reads better and costs nothing.
-
-An error whose own type is a functional interface is unaffected, since it is not a `Supplier`. The one shape that needs a hand is such an error written *as a lambda*, which reads as a supplier and fails to infer; name the error type to reach the eager overload: `maybeUser.<MyError>toEitherPath(() -> "boom")`.
-
-Neither overload takes a null error. A null value or a null supplier is rejected with a `NullPointerException` where the conversion is written, and so is a supplier that returns null when the path is empty. A bare `null` picks the deferred overload, so its message reads `errorSupplier must not be null`. Where no detail is needed, pass a real error such as `Unit.INSTANCE`.
-~~~
-
-This is useful when:
-- An optional value becomes a required value
-- You need to propagate error information downstream
-
-<!-- verify -->
-```java
-// Service that returns Maybe internally but Either externally
-public EitherPath<AppError, User> getUserOrError(String id) {
-    return Path.maybe(userRepository.findById(id))
-        .toEitherPath(() -> AppError.notFound(id));
-}
-```
-
-### EitherPath → MaybePath
-
-Discard error information:
-
-<!-- verify -->
-```java
-EitherPath<String, User> eitherUser = Path.either(validateUser(input));
-
-// Errors become Nothing
-MaybePath<User> maybeUser = eitherUser.toMaybePath();
-```
-
-This is useful when:
-- You only care about success/failure, not the error details
-- Integrating with APIs that expect Maybe
-
----
-
-## TryPath Conversions
-
-### TryPath → EitherPath
-
-Convert exceptions to typed errors:
-
-<!-- verify -->
-```java
-TryPath<Config> tryConfig = Path.tryOf(() -> loadConfig());
-
-// Keep the exception as the error type
-EitherPath<Throwable, Config> withException =
-    tryConfig.toEitherPath(ex -> ex);
-
-// Transform exception to your error type
-EitherPath<ConfigError, Config> withTypedError =
-    tryConfig.toEitherPath(ex -> new ConfigError("Failed to load: " + ex.getMessage()));
-
-// Describe the exception: unlike getMessage(), toString() is never null
-EitherPath<String, Config> withMessage =
-    tryConfig.toEitherPath(Throwable::toString);
-```
-
-The function must not return null: a `Left` always holds an error, so a null is refused with a `NullPointerException`. `Throwable::getMessage` returns null for an exception built without a message, so describe the exception another way.
-
-### TryPath → MaybePath
-
-Failures become Nothing:
-
-<!-- verify -->
-```java
-TryPath<Integer> parsed = Path.tryOf(() -> Integer.parseInt(input));
-
-// Failure → Nothing, Success → Just
-MaybePath<Integer> maybeParsed = parsed.toMaybePath();
-
-// Use case: optional parsing
-MaybePath<Integer> port = Path.tryOf(() -> Integer.parseInt(config.get("port")))
-    .toMaybePath()
-    .orElse(() -> Path.just(8080));  // Default port
-```
-
-### EitherPath → TryPath
-
-Wrap error as exception:
-
-<!-- verify -->
-```java
-EitherPath<String, User> eitherUser = Path.either(validateUser(input));
-
-// The error becomes whatever exception you name for it
-TryPath<User> tryUser = eitherUser.toTryPath(RuntimeException::new);
-```
-
----
-
-## IOPath Conversions
-
-### IOPath → TryPath
-
-Execute the IO and capture the result:
-
-<!-- verify -->
-```java
-IOPath<Data> ioData = Path.io(() -> fetchFromNetwork());
-
-// Execute and capture in Try
-TryPath<Data> tryData = ioData.toTryPath();
-// The IO has been executed at this point!
-```
-
-~~~admonish warning title="IO Execution"
-`toTryPath()` executes the IO immediately. The result is no longer deferred.
-~~~
-
-### IOPath Safe Execution
-
-For explicit control over execution:
-
-<!-- verify -->
-```java
-IOPath<Data> io = Path.io(() -> fetchData());
-
-// Execute safely (captures exceptions)
-Try<Data> result = io.runSafe();
-
-// Then convert to path if needed
-TryPath<Data> tryPath = Path.tryPath(result);
-```
-
----
-
-## ValidationPath Conversions
-
-### EitherPath → ValidationPath
-
-Convert to accumulating validation mode:
-
-<!-- verify -->
-```java
-EitherPath<String, Integer> eitherValue = Path.right(42);
-
-// Convert to ValidationPath. The Semigroup says how errors combine.
-ValidationPath<String, Integer> validationValue =
-    eitherValue.toValidationPath(Semigroups.string("; "));
-
-// Now can use accumulating operations
-ValidationPath<String, Integer> other = Path.valid(10, Semigroups.string("; "));
-ValidationPath<String, Integer> combined =
-    validationValue.zipWithAccum(other, Integer::sum);
-```
-
-### ValidationPath → EitherPath
-
-Convert back to short-circuiting mode:
-
-<!-- verify -->
-```java
-ValidationPath<List<String>, User> validated = validateUserPath(input);
-
-// Convert to EitherPath for chaining
-EitherPath<List<String>, User> either = validated.toEitherPath();
-
-// Now can use via() for dependent operations
-EitherPath<List<String>, Order> order = either
-    .via(user -> Path.<List<String>, Order>right(createOrder(user)));
-```
-
-### MaybePath → ValidationPath
-
-`toValidationPath` takes the error and the `Semigroup` that combines errors, and `toValidationPathGet` takes a supplier of the error instead. `OptionalPath` has both.
-
-<!-- verify -->
-```java
-MaybePath<User> maybeUser = Path.maybe(findUser(id));
-Semigroup<ServiceError> firstError = Semigroups.first();
-
-// The error is built whichever way the Maybe went
-ValidationPath<ServiceError, User> checked =
-    maybeUser.toValidationPath(new ServiceError.UserNotFound(), firstError);
-
-// Deferred: the supplier runs only on the Nothing branch
-ValidationPath<ServiceError, User> deferred =
-    maybeUser.toValidationPathGet(() -> new ServiceError.UserNotFound(), firstError);
-```
-
-A `Semigroup` typed to the parent, such as `firstError`, settles the error type, so a supplier that builds one subtype of a sealed error needs no type witness. The deferred form has its own name because, beside a `Semigroup`, a lambda could not tell the compiler which form was meant.
-
-### TryPath → ValidationPath
-
-Convert exceptions to validation errors:
-
-<!-- verify -->
-```java
-TryPath<Config> tryConfig = Path.tryOf(() -> loadConfig());
-
-// Transform exception to error type
-ValidationPath<String, Config> validConfig =
-    tryConfig.toValidationPath(
-        ex -> "Config error: " + ex.getMessage(), Semigroups.string("; "));
-```
-
-### When to Convert
-
-Convert `EitherPath` to `ValidationPath` when:
-
-- You need to combine multiple independent validations
-- You want to accumulate all errors, not just the first
-
-Convert `ValidationPath` to `EitherPath` when:
-
-- You need to chain dependent operations with `via`
-- You want fail-fast behaviour for the next step
-
----
-
-## IdPath Conversions
-
-`IdPath` wraps pure values with no failure case. Conversions are straightforward:
-
-### IdPath → MaybePath
-
-<!-- verify -->
-```java
-IdPath<String> idValue = Path.id("hello");
-
-// Always becomes Just (IdPath cannot fail)
-MaybePath<String> maybe = idValue.toMaybePath();
-// → Just("hello")
-```
-
-### MaybePath → IdPath
-
-<!-- verify -->
-```java
-MaybePath<String> maybe = Path.just("hello");
-
-// An IdPath always holds a value, so absence has to go somewhere: it throws
-IdPath<String> id = maybe.toIdPath(() -> new NoSuchElementException("no user"));
-// → Id("hello")
-```
-
-~~~admonish warning title="This is not a defaulting conversion"
-`toIdPath` takes a `Supplier<? extends RuntimeException>`, not a fallback value. `IdPath` is the identity path and cannot represent absence, so a `Nothing` cannot be carried across and the supplier's exception is thrown instead. To *default* rather than throw, extract first: `Path.id(maybe.getOrElse("default"))`.
-~~~
-
-### IdPath Use Cases
-
-`IdPath` is useful when:
-
-- Working with generic code that expects a path type
-- You have a pure value but need path operations (`map`, `via`)
-- Testing monadic code with known values
-
----
-
-## OptionalPath Conversions
-
-`OptionalPath` bridges Java's `java.util.Optional` with the Path API.
-
-### OptionalPath ↔ MaybePath
-
-<!-- verify -->
-```java
-// From Optional
-Optional<String> javaOpt = Optional.of("hello");
-OptionalPath<String> optPath = Path.optional(javaOpt);
-
-// To MaybePath
-MaybePath<String> maybe = optPath.toMaybePath();
-
-// From MaybePath
-MaybePath<String> maybe2 = Path.just("world");
-OptionalPath<String> optPath2 = maybe2.toOptionalPath();
-
-// To Optional
-Optional<String> javaOpt2 = optPath2.run();
-```
-
-### OptionalPath → EitherPath
-
-<!-- verify -->
-```java
-OptionalPath<User> optUser = Path.optional(findUserOptional(id));
-
-// Provide error for empty case
-EitherPath<String, User> either = optUser.toEitherPath("User not found");
-
-// Or defer building it to the empty branch
-EitherPath<AppError, User> lazy = optUser.toEitherPath(() -> AppError.notFound(id));
-```
-
-### When to Use OptionalPath
-
-Use `OptionalPath` when:
-
-- Integrating with Java APIs that return `Optional`
-- You want path operations on Optional values
-- Bridging between Java stdlib and higher-kinded-j
-
----
-
-## GenericPath Conversions
-
-`GenericPath` wraps any `Kind<F, A>` with a `Monad` instance, providing an escape hatch for custom types.
-
-### Creating GenericPath
-
-<!-- verify -->
-```java
-// Wrap any Kind with its Monad instance
-Kind<MaybeKind.Witness, String> maybeKind = MAYBE.widen(Maybe.just("hello"));
-GenericPath<MaybeKind.Witness, String> generic = Path.generic(
-    maybeKind,
-    Instances.monadError(maybe())
-);
-```
-
-### Using GenericPath
-
-<!-- verify -->
-```java
-// All standard path operations work
-GenericPath<MaybeKind.Witness, Integer> mapped = generic.map(String::length);
-
-GenericPath<MaybeKind.Witness, String> chained = generic.via(s ->
-    Path.generic(MAYBE.widen(Maybe.just(s.toUpperCase())), Instances.monadError(maybe()))
-);
-
-// Extract the underlying Kind
-Kind<MaybeKind.Witness, String> underlying = generic.runKind();
-```
-
-### When to Use GenericPath
-
-Use `GenericPath` when:
-
-- Working with custom monad types not covered by specific Path types
-- Writing generic code that works with any monad
-- You need path operations for a third-party `Kind` type
-
-~~~admonish note title="GenericPath Limitations"
-`GenericPath` provides `Chainable` operations but recovery operations depend on the underlying monad supporting error handling.
-~~~
-
----
-
-## Lifting Values
-
-### Lifting to MaybePath
-
-<!-- verify -->
-```java
-// From a value
-MaybePath<String> just = Path.just("hello");
-
-// From Nothing
-MaybePath<String> nothing = Path.nothing();
-
-// From nullable
-String nullable = possiblyNullValue();
-MaybePath<String> maybe = Path.maybe(nullable);
-
-// Conditional lifting
-MaybePath<Integer> validated = value > 0
-    ? Path.just(value)
-    : Path.nothing();
-```
-
-### Lifting to EitherPath
-
-<!-- verify -->
-```java
-// Success
-EitherPath<AppError, Integer> success = Path.right(42);
-
-// Failure
-EitherPath<AppError, Integer> failure = Path.left(new AppError("failed"));
-
-// Conditional lifting
-EitherPath<String, Integer> validated = value > 0
-    ? Path.right(value)
-    : Path.left("Value must be positive");
-```
-
-### Lifting to TryPath
-
-<!-- verify -->
-```java
-// Success
-TryPath<Integer> success = Path.success(42);
-
-// Failure
-TryPath<Integer> failure = Path.failure(new RuntimeException("error"));
-
-// From computation
-TryPath<Config> config = Path.tryOf(() -> loadConfig());
-```
-
-### Lifting to IOPath
-
-<!-- verify -->
-```java
-// Pure value (no side effects)
-IOPath<Integer> pure = Path.ioPure(42);
-
-// Deferred computation
-IOPath<String> deferred = Path.io(() -> readFile());
-```
-
-### Lifting to ValidationPath
-
-<!-- verify -->
-```java
-// Valid value
-ValidationPath<String, Integer> valid = Path.valid(42, Semigroups.first());
-
-// Invalid value
-ValidationPath<String, Integer> invalid =
-    Path.invalid("Must be positive", Semigroups.first());
-
-// From existing Validated
-Validated<String, User> validated = validatedUser(input);
-ValidationPath<String, User> path = Path.validated(validated, Semigroups.first());
-```
-
-### Lifting to IdPath
-
-<!-- verify -->
-```java
-// Wrap a pure value
-IdPath<String> id = Path.id("hello");
-
-// From existing Id
-Id<Integer> idValue = Id.of(42);
-IdPath<Integer> idPath = Path.idPath(idValue);
-```
-
-### Lifting to OptionalPath
-
-<!-- verify -->
-```java
-// From Optional
-OptionalPath<String> present = Path.optional(Optional.of("hello"));
-OptionalPath<String> empty = Path.optional(Optional.empty());
-
-// From nullable value
-OptionalPath<String> fromNullable = Path.optional(Optional.ofNullable(possiblyNull));
-```
-
-### Lifting to GenericPath
-
-<!-- verify -->
-```java
-// Wrap any Kind with its Monad
-Kind<ListKind.Witness, Integer> listKind = LIST.widen(List.of(1, 2, 3));
-GenericPath<ListKind.Witness, Integer> genericList = Path.generic(listKind, Instances.monadZero(list()));
-```
-
----
-
-## Terminal Operations
-
-### MaybePath Extraction
-
-<!-- verify -->
-```java
-MaybePath<String> path = Path.just("hello");
-
-// Get underlying Maybe
-Maybe<String> maybe = path.run();
-
-// Get or default
-String value = path.getOrElse("default");
-
-// Get or compute default
-String computed = path.getOrElseGet(() -> computeDefault());
-
-// Check presence
-boolean hasValue = path.run().isJust();
-```
-
-### EitherPath Extraction
-
-<!-- verify -->
-```java
-EitherPath<String, Integer> path = Path.right(42);
-
-// Get underlying Either
-Either<String, Integer> either = path.run();
-
-// Pattern match with fold
-String result = either.fold(
-    error -> "Error: " + error,
-    value -> "Value: " + value
-);
-
-// Get success (throws if Left)
-Integer value = either.getRight();
-
-// Get error (throws if Right)
-String error = either.getLeft();
-
-// Check state
-boolean isSuccess = either.isRight();
-```
-
-### TryPath Extraction
-
-<!-- verify -->
-```java
-TryPath<Integer> path = Path.success(42);
-
-// Get underlying Try
-Try<Integer> tryValue = path.run();
-
-// Get or default
-Integer value = path.getOrElse(-1);
-
-// Get or compute
-Integer computed = path.getOrElseGet(() -> computeIntDefault());
-
-// Check state
-boolean succeeded = tryValue.isSuccess();
-
-// Handle both sides, failure first
-String message = tryValue.fold(
-    cause -> "Error: " + cause.getMessage(),
-    ok -> "Value: " + ok);
-```
-
-### IOPath Extraction
-
-<!-- verify -->
-```java
-IOPath<String> path = Path.io(() -> readFile());
-
-// Execute (may throw)
-String result = path.unsafeRun();
-
-// Execute safely
-Try<String> captured = path.runSafe();
-
-// Convert to Try for further composition
-TryPath<String> tryPath = path.toTryPath();
-```
-
-### ValidationPath Extraction
-
-<!-- verify -->
-```java
-ValidationPath<List<String>, User> path = validateUserPath(input);
-
-// Get underlying Validated
-Validated<List<String>, User> validated = path.run();
-
-// Pattern match with fold
-String result = validated.fold(
-    errors -> "Errors: " + errors,
-    user -> "Valid: " + user.name()
-);
-
-// Check state
-boolean isValid = validated.isValid();
-boolean isInvalid = validated.isInvalid();
-```
-
-### IdPath Extraction
-
-<!-- verify -->
-```java
-IdPath<String> path = Path.id("hello");
-
-// Get underlying Id
-Id<String> id = path.run();
-
-// Get the value (always succeeds)
-String value = id.value();
-// or
-String direct = path.get();
-```
-
-### OptionalPath Extraction
-
-<!-- verify -->
-```java
-OptionalPath<String> path = Path.optional(Optional.of("hello"));
-
-// Get underlying Optional
-Optional<String> opt = path.run();
-
-// Get or default
-String value = opt.orElse("default");
-
-// Get or throw
-String required = opt.orElseThrow(() -> new NoSuchElementException());
-```
-
-### GenericPath Extraction
-
-<!-- verify -->
-```java
-GenericPath<MaybeKind.Witness, String> path = Path.generic(
-    MAYBE.widen(maybeValue), Instances.monadError(maybe()));
-
-// Get underlying Kind
-Kind<MaybeKind.Witness, String> kind = path.runKind();
-
-// Narrow to concrete type
-Maybe<String> narrowed = MAYBE.narrow(kind);
-```
-
----
-
-## Conversion Chains
-
-Real code often chains multiple conversions:
-
-<!-- verify -->
-```java
-// Start with Maybe, end with Either with error handling
-EitherPath<ServiceError, Order> processOrder(String userId, OrderInput input) {
-    return Path.maybe(userRepository.findById(userId))         // MaybePath<User>
-        .<ServiceError>toEitherPath(new ServiceError.UserNotFound())
-        .via(user -> Path.tryOf(() -> validateOrder(input))    // Chain TryPath
-            .<ServiceError>toEitherPath(ServiceError.ValidationFailed::new)
-            .via(validated -> Path.either(createOrder(user, validated))));
-}
-```
-
----
-
-## Best Practices
-
-### Convert at Boundaries
-
-Convert at service boundaries, not throughout:
-
-<!-- verify -->
-```java
-// Good: Convert once at the boundary
-public EitherPath<AppError, User> getUser(String id) {
-    return Path.maybe(repository.findById(id))  // Internal Maybe
-        .toEitherPath(AppError.notFound(id));      // Convert at boundary
-}
-
-// Avoid: Converting back and forth
-public EitherPath<AppError, User> getUserTheLongWayRound(String id) {
-    return Path.maybe(repository.findById(id))
-        .toEitherPath(AppError.notFound(id))
-        .toMaybePath()  // Why convert back?
-        .toEitherPath(AppError.notFound(id)); // And forth again?
-}
-```
-
-### Match Error Granularity
-
-Choose the right error type for the layer:
-
-<!-- verify -->
-```java
-// Repository: Maybe (absence is normal)
-public Maybe<User> findById(String id) {
-    return repository.findById(id);
-}
-
-// Service: Either with domain errors
-public EitherPath<UserError, User> getUserById(String id) {
-    return Path.maybe(repository.findById(id))
-        .toEitherPath(UserError.NOT_FOUND);
-}
-
-// Controller: Either with HTTP-friendly errors
-public EitherPath<HttpError, UserDto> getUser(String id) {
-    return userService.getUserById(id)
-        .mapError(this::toHttpError)
-        .map(UserDto::from);
-}
-```
-
----
-
-## Summary
-
-### Error-Handling Path Conversions
-
-| From | To | Method | Notes |
-|------|-----|--------|-------|
-| MaybePath | EitherPath | `toEitherPath(error)`, `toEitherPath(errorSupplier)` | Nothing → Left |
-| EitherPath | MaybePath | `toMaybePath()` | Left → Nothing |
-| TryPath | EitherPath | `toEitherPath(mapper)` | Exception → Left |
-| TryPath | MaybePath | `toMaybePath()` | Failure → Nothing |
-| EitherPath | TryPath | `toTryPath(errorToException)` | Left → the exception the function builds |
-| IOPath | TryPath | `toTryPath()` | Executes the IO |
-
-### Validation Path Conversions
-
-| From | To | Method | Notes |
-|------|-----|--------|-------|
-| MaybePath | ValidationPath | `toValidationPath(error, semigroup)`, `toValidationPathGet(errorSupplier, semigroup)` | Nothing → Invalid |
-| OptionalPath | ValidationPath | `toValidationPath(error, semigroup)`, `toValidationPathGet(errorSupplier, semigroup)` | Empty → Invalid |
-| EitherPath | ValidationPath | `toValidationPath(semigroup)` | Preserves success/failure |
-| ValidationPath | EitherPath | `toEitherPath()` | Preserves valid/invalid |
-| TryPath | ValidationPath | `toValidationPath(mapper, semigroup)` | Exception → Invalid |
-
-### Utility Path Conversions
-
-| From | To | Method | Notes |
-|------|-----|--------|-------|
-| IdPath | MaybePath | `toMaybePath()` | Always Just |
-| MaybePath | IdPath | `toIdPath(exceptionSupplier)` | Nothing → throws the supplied exception |
-| OptionalPath | MaybePath | `toMaybePath()` | Empty → Nothing |
-| MaybePath | OptionalPath | `toOptionalPath()` | Nothing → Empty |
-| OptionalPath | EitherPath | `toEitherPath(error)`, `toEitherPath(errorSupplier)` | Empty → Left |
-| Any Kind | GenericPath | `Path.generic(kind, monad)` | Universal wrapper |
-
-Continue to the [Cookbook](patterns.md) for real-world usage patterns.
 
 ~~~admonish tip title="See Also"
-- [Natural Transformation](../functional/natural_transformation.md) - The concept behind converting between type constructors
+- [Natural Transformation](../functional/natural_transformation.md): The concept behind converting between type constructors
+- [Common Compiler Errors](compiler_errors.md#2-a-step-that-returns-the-wrong-kind-of-path): What javac says when a step returns another kind of Path
 ~~~
 
 ---
@@ -16294,25 +15529,7 @@ Continue to the [Cookbook](patterns.md) for real-world usage patterns.
 
 # Common Compiler Errors
 
-Java's type inference works well for most Effect Path usage, but generic-heavy code occasionally produces confusing messages. This page covers the things that most often go wrong. Find your symptom in the [Find your message](#find-your-message) table and follow it to its section.
-
-~~~admonish info title="What You'll Learn"
-- Which Path mistakes javac catches, which ones only the HKJ checker catches, and the one nothing catches
-- How to read a message that names `Chainable<? extends EitherPath<? extends AppError,?>,B>`
-- How to pin the error type `E` so it never silently becomes `Object`
-- How to convert at the boundary when a step returns the wrong kind of Path
-- When to reach for `map` rather than `via`, and how to unblock a lambda javac cannot infer
-~~~
-
-~~~admonish warning title="§2 to §5 and §7 are javac errors"
-- **§2 to §5 and §7 stop the build.** The message is quoted in each section. With the build plugin, the HKJ checker adds a line beside javac's for §2 and §5, and for a lambda in §3, that names the fix. See [Compile-Time Checks](../tooling/compile_checks.md).
-- **§6 compiles, and the HKJ checker warns.** With the build plugin, a `map` whose function returns a Path draws a warning.
-- **§1 compiles, and nothing reports it.** `E` becomes `Object` and stays there, until a chain typed on a real error rejects it.
-
-The silent case carries a snippet the book's build compiles, asserting that it still compiles. A change that makes it loud fails that build rather than passing in silence.
-~~~
-
----
+_Find your message in the table, then go to its cause and its fix._
 
 ## Find your message
 
@@ -16362,6 +15579,8 @@ flowchart TD
 ```
 
 In words: javac stops §2 to §5 and §7, the HKJ checker warns about §6, and nothing reports §1. A deferred Path that is built and dropped is on [Capability Interfaces](capabilities.md#discarded-effect).
+
+The checker's part needs the build plugin, as [Compile-Time Checks](../tooling/compile_checks.md) says. With it, a line beside javac's error names the fix for §2 and §5, and for a lambda in §3.
 
 ---
 
@@ -16835,15 +16054,6 @@ To keep the `Optional` as the value, which is rarely what a lookup wants, say so
 
 ---
 
-~~~admonish info title="Key Takeaways"
-* **§2 to §5 and §7 are javac errors.** For §2, §3 and §5 the build plugin's checker adds a line beside javac's that names the fix.
-* **`Path.maybe` unwraps an `Optional`.** Write `Path.just(optional)` to keep it as the value.
-* **Pin `E` at the source.** `Path.<E, A>right(...)` costs nothing at runtime and stops `Object` leaking into an error type.
-* **A step must be the chain's own kind of Path.** Convert at the boundary with `toEitherPath` or `toMaybePath`.
-* **`map` transforms, `via` chains.** A function returning a plain value belongs in `map`; one returning a Path belongs in `via`, and the HKJ checker warns about a `map` given one.
-* **A step may fail with a variant of the chain's error, not a wider one.** Type the chain on the wider error where it starts, or map the step's error into the chain's.
-~~~
-
 ~~~admonish tip title="See Also"
 - [Compile-Time Checks](../tooling/compile_checks.md): the checker's notes beside these errors, with setup and configuration
 - [Capability Interfaces](capabilities.md#the-family-parameter): the family parameter that makes javac check each step
@@ -16862,225 +16072,244 @@ To keep the `Optional` as the value, which is rarely what a lookup wants, say so
 
 # Production Readiness
 
-Senior engineers evaluating a library for production use inevitably ask three questions: "What do the stack traces look like?", "How much does the abstraction cost?", and "Will it blow the stack?" This page answers all three honestly, with data.
+_What a Path chain's stack trace shows, what its wrappers cost, and when a chain can overflow the stack._
 
-~~~admonish info title="What You'll Learn"
-- How to read stack traces from Path chains and add debug logging
-- The allocation cost of wrapper objects and why it is negligible in practice
-- When recursive chains can overflow the JVM stack and how to prevent it
+| You want to know | In short |
+|---|---|
+| [How to read a stack trace through a Path](#reading-path-chain-stack-traces) | Start at the last `Caused by`, and go up to the first block that has a frame of yours. That frame is the step that threw, or a method it called |
+| [What the wrappers cost](#allocation-overhead) | On an `EitherPath`, 32 bytes for a `map` on a success, and nothing for a `via` |
+| [Whether a chain can overflow the stack](#stack-safety-and-trampolining) | A long chain of `via`, `map` and `recover` does not. A method that calls itself inside a step of an eager Path can |
+
+~~~admonish example title="See Example Code"
+**The code on this page is [ProductionBook.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/book/effect/production/ProductionBook.java) and its [ProductionBookTest.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/test/java/org/higherkindedj/example/book/effect/production/ProductionBookTest.java).** The test compares each trace with the one printed here.
 ~~~
 
 ---
 
-## Reading Path Chain Stack Traces
+## Reading a Path chain's stack trace {#reading-path-chain-stack-traces}
 
-Path chains produce deeper stack traces than their imperative equivalents. Each `map`, `via`, or `recover` call adds a frame. This is the trade-off for composability; the good news is that the traces are predictable once you know what to look for.
+A failure you return, such as a `Left`, has no stack trace, because it is a value. A trace appears when a step throws. Read any of them in this order:
 
-### An Annotated Example
+1. **Start at the last `Caused by`**, if there is one. Pass over one under `Suppressed`, which belongs to a clean-up that failed as well.
+2. **Find your first frame in that block.** It is the step that threw, or a method that step called. If the block has no frame of yours, go up one block and look again. An HTTP client, for example, wraps the exception of the socket under it.
+3. **Find your next frame after the library's.** On an eager Path it built the chain. On a [deferred](capabilities.md#deferred) Path it ran the chain. Where the block ends in `... n more`, those frames are the last ones of the block before it, so look there.
 
-Consider a simple service pipeline:
-
-<!-- verify -->
-```java
-EitherPath<AppError, Invoice> result =
-    Path.<AppError, String>right(orderId)
-        .via(id -> lookupOrder(id))          // step 1
-        .via(order -> validateOrder(order))   // step 2
-        .map(order -> generateInvoice(order)) // step 3
-        .recover(error -> Invoice.empty());   // step 4
-```
-
-If `validateOrder` throws an unexpected `NullPointerException`, the stack trace might look like this:
-
-```
-java.lang.NullPointerException: Cannot invoke "Address.postcode()" on null reference
-    at com.example.OrderService.validateOrder(OrderService.java:47)    // <-- YOUR CODE: the actual failure
-    at com.example.OrderService.lambda$process$1(OrderService.java:23) // <-- YOUR CODE: the .via() lambda
-    at org.higherkindedj.hkt.either.Either.flatMap(Either.java:142)    //     library internals (skip)
-    at org.higherkindedj.hkt.effect.EitherPath.via(EitherPath.java:98) //     library internals (skip)
-    at com.example.OrderService.process(OrderService.java:23)          // <-- YOUR CODE: the chain call site
-    at com.example.OrderController.handleOrder(OrderController.java:31)
-    ...
-```
-
-### How to Read Path Stack Traces
-
-The pattern is consistent:
-
-1. **Top of the trace**: your code that threw the exception (the business logic inside the lambda)
-2. **Middle frames**: library internals (`Either.flatMap`, `EitherPath.via`); skip these
-3. **Lower frames**: the call site where you built the chain, then your normal application frames
-
-**Rule of thumb:** look for your package name in the trace. The topmost frame with your package is the failing business logic; the next one down is the chain step that invoked it.
-
-### Using peek for Debug Logging
-
-When you need to inspect intermediate values without breaking the chain, `peek` provides observation points:
+In the traces here, `>` marks the frames that are yours, and the example's package is shown as `com.example.orders`. Line numbers are left out, and `(library frames)` stands for several frames of the library. The code uses these imports:
 
 <!-- verify -->
 ```java
-EitherPath<AppError, Invoice> result =
-    Path.<AppError, String>right(orderId)
-        .via(id -> lookupOrder(id))
-        .peek(order -> log.debug("Looked up order: {}", order.id()))
-        .via(order -> validateOrder(order))
-        .peek(order -> log.debug("Validated order: {}", order.id()))
-        .map(order -> generateInvoice(order));
+import org.higherkindedj.hkt.effect.EitherPath;
+import org.higherkindedj.hkt.effect.IOPath;
+import org.higherkindedj.hkt.effect.Path;
+import org.higherkindedj.hkt.effect.VResultPath;
+import org.higherkindedj.hkt.effect.VTaskPath;
 ```
 
-`peek` runs a side effect on the success track without changing the value. If the chain has already diverted to the error track, `peek` is skipped. This makes it safe to leave debug logging in place; it only executes on the happy path and has negligible cost.
+### An eager Path's trace {#an-annotated-example}
 
-~~~admonish tip title="Naming Your Lambdas"
-For clearer stack traces, extract lambdas into named methods:
+This chain labels an order by its first item. `find` gives the order, or a `NotFound`:
 
-<!-- verify -->
 ```java
-// Anonymous lambda: shows as lambda$process$1 in traces
-EitherPath<AppError, Order> viaLambda =
-    Path.<AppError, String>right(orderId)
-        .via(id -> lookupOrder(id));
+  static EitherPath<OrderError, String> label(JpaOrders orders, UUID id) {
+    return find(orders, id).map(ProductionBook::firstItem);
+  }
 
-// Method reference: shows as OrderService.lookupOrder in traces
-EitherPath<AppError, Order> viaReference =
-    Path.<AppError, String>right(orderId)
-        .via(this::lookupOrder);
+  // The bug: an order with no lines has no first item
+  static String firstItem(Order order) {
+    return order.lines().getFirst().sku();
+  }
+
 ```
 
-Method references produce more readable stack frames than anonymous lambdas.
-~~~
+```text
+java.util.NoSuchElementException
+    at java.base/java.util.List.getFirst(List.java)
+  > at com.example.orders.ProductionBook.firstItem(ProductionBook.java)
+    at org.higherkindedj.hkt.either.Either.map(Either.java)
+    at org.higherkindedj.hkt.effect.EitherPath.map(EitherPath.java)
+  > at com.example.orders.ProductionBook.label(ProductionBook.java)
+```
+
+`firstItem` is the step that threw, and `label` built the chain. An eager Path runs each step as its line is reached, so `label` is still on the stack.
+
+### A deferred Path's trace {#a-deferred-paths-trace}
+
+An `IOPath` is built in one place and run in another:
+
+```java
+  static IOPath<String> labelLater(JpaOrders orders, UUID id) {
+    return Path.io(() -> orders.findById(id).orElseThrow()).map(ProductionBook::firstItem);
+  }
+
+  static String print(IOPath<String> label) {
+    return label.unsafeRun();
+  }
+
+```
+
+```text
+java.util.NoSuchElementException
+    at java.base/java.util.List.getFirst(List.java)
+  > at com.example.orders.ProductionBook.firstItem(ProductionBook.java)
+    (library frames)
+    at org.higherkindedj.hkt.effect.IOPath.unsafeRun(IOPath.java)
+  > at com.example.orders.ProductionBook.print(ProductionBook.java)
+```
+
+`firstItem` is again the step that threw. The next frame is `print`, which ran the Path. `labelLater`, which built it, has already returned, so the trace cannot name it.
+
+### A trace with a cause {#a-trace-with-a-cause}
+
+`VTaskPath.unsafeRun()` wraps a checked exception in a `VTaskExecutionException`, so the step is under `Caused by`:
+
+```java
+  static VTaskPath<BigDecimal> quoteLater(Order order) {
+    return Path.vtask(() -> quote(order));
+  }
+
+  // The courier cannot be reached
+  static BigDecimal quote(Order order) throws IOException {
+    throw new IOException("courier unreachable");
+  }
+
+  static String printQuote(VTaskPath<BigDecimal> quote) {
+    return quote.unsafeRun().toString();
+  }
+
+```
+
+```text
+org.higherkindedj.hkt.vtask.VTaskExecutionException: java.io.IOException: courier unreachable
+    at org.higherkindedj.hkt.vtask.VTask.run(VTask.java)
+    at org.higherkindedj.hkt.effect.DefaultVTaskPath.unsafeRun(DefaultVTaskPath.java)
+  > at com.example.orders.ProductionBook.printQuote(ProductionBook.java)
+Caused by: java.io.IOException: courier unreachable
+  > at com.example.orders.ProductionBook.quote(ProductionBook.java)
+  > at com.example.orders.ProductionBook.lambda$quoteLater$0(ProductionBook.java)
+    at org.higherkindedj.hkt.vtask.VTask.lambda$of$0(VTask.java)
+    at org.higherkindedj.hkt.vtask.VTask.run(VTask.java)
+    ... 2 more
+```
+
+The first block says who ran the Path, and the second says which step threw. The `2 more` are `unsafeRun` and `printQuote`, from the first block.
+
+A `CompletableFuturePath` wraps an exception too, in a `CompletionException`. When its future was still running, the step ran on the thread that completed the future, so the trace does not name the method that built the chain.
+
+### Making a trace easier to read {#making-a-trace-easier-to-read}
+
+- **Give a step a named method.** `firstItem` appears in a trace under its own name. A lambda appears under the method that wrote it, as `lambda$quoteLater$0` does.
+- **Expect no caller under a step that ran on another thread.** `parZipWith` and `runAsync` run steps on virtual threads, and so does a `VTaskPath`'s `zipWith`. The step's own block then names the step, and not the method that ran the Path.
+- **Expect no step in a `TimeoutException`.** The trace of a `withTimeout` that ran out names the method that ran the Path, so put the step's name in a log line.
+- **Log an exception before you turn it into a `Left`.** The `Left` holds your error and no trace. [TryPath → EitherPath](conversions.md#trypath--eitherpath) shows `peekFailure` doing this.
+
+### Using `peek` for debug logging {#using-peek-for-debug-logging}
+
+`peek` looks at the value on the success track and hands it on, so a log line can sit between two steps:
+
+```java
+  static EitherPath<OrderError, String> labelTraced(
+      JpaOrders orders, UUID id, Consumer<String> debug) {
+    return find(orders, id)
+        .peek(order -> debug.accept("found " + order.id() + ", lines: " + order.lines().size()))
+        .map(ProductionBook::firstItem);
+  }
+
+```
+
+For the order with no lines, the last line before the exception ends in `lines: 0`, so you can see what the failing step was given. After a failure, `peek` is skipped. Keep a `peek` to logging: [a write belongs in a step of its own](composition.md#mistake-2-side-effects-in-map).
 
 ---
 
-## Allocation Overhead
+## Allocation overhead {#allocation-overhead}
 
-Every step in a Path chain creates a small wrapper object. A `map` call on `EitherPath` creates one new `Either` and one new `EitherPath`. This is real allocation, and it is worth understanding.
+A Path is a small object round a value, so a step that makes a new Path allocates. This is what each step of an `EitherPath` adds to the work your own function does:
 
-### The Cost in Context
+| Step | On a `Right` | On a `Left` |
+|---|---|---|
+| `map` | 32 bytes: a `Right`, and the `EitherPath` that holds it | 16 bytes: an `EitherPath` |
+| `via` | Nothing: the next Path is the one your step returned | Nothing |
+| `recover` | Nothing | 32 bytes: a `Right`, and the `EitherPath` that holds it |
 
-| Operation | Typical Cost | Order of Magnitude |
-|-----------|-------------|-------------------|
-| Wrapper allocation (`EitherPath`, `MaybePath`) | 5-20 ns | Nanoseconds |
-| `map` or `via` step (wrapper + lambda object) | 10-50 ns | Nanoseconds |
-| HashMap lookup | 10-100 ns | Nanoseconds |
-| JSON serialisation (small object) | 1-10 us | Microseconds |
-| Database query (local) | 0.5-5 ms | Milliseconds |
-| HTTP request (same data centre) | 1-50 ms | Milliseconds |
-| HTTP request (cross-region) | 50-200 ms | Milliseconds |
+The same logic written with `if` allocates none of these. Neither form avoids what a step makes for itself, such as a record or a lambda that captures a variable.
 
-A typical Path chain of five steps adds roughly 50-250 nanoseconds of overhead. A single database call takes 500,000-5,000,000 nanoseconds. The wrapper overhead is three to four orders of magnitude smaller than any I/O operation your application performs.
+`EitherPathBenchmark` in the [JMH suite](../benchmarks.md) measures every figure in the table, on JDK 25 with its default object layout. The project's build checks them on every pull request.
 
-### When Overhead Matters
+A deferred Path allocates when its steps are described, and again each time it is run. Building a chain of fifty `via` steps on an `IOPath` and running it once allocates 4,896 bytes, as `IOPathBenchmark` measures. Those bytes include the fifty Paths that the steps return.
 
-Allocation overhead is not zero, and in two scenarios it deserves attention:
+### When overhead matters {#when-overhead-matters}
 
-1. **Tight computational loops** processing millions of items per second with no I/O. If you are writing a number-crunching inner loop, use primitive types directly. Path types are designed for orchestrating effectful operations, not replacing arithmetic.
+These objects are short-lived, which is the case the garbage collector handles best. A step that calls a database or another service costs far more than its wrapper.
 
-2. **Very long chains** (hundreds of steps). Each step allocates, and the objects are short-lived, which means GC pressure. In practice, chains rarely exceed 10-20 steps. If yours does, consider breaking it into named submethods that each return a Path.
+Leave Paths out of a loop that does arithmetic over millions of items with no I/O, and use primitives there. Put the whole loop inside one step instead, and you pay for one wrapper.
 
-For the vast majority of applications, particularly those performing any I/O, **the overhead is negligible**.
+### Measuring it yourself {#measuring-it-yourself}
 
-### Measuring It Yourself
-
-The project includes JMH benchmarks that measure construction, execution, and composition overhead for all Path types. To run the most relevant ones:
+To see the figures on your own machine, run the benchmarks with the allocation profiler:
 
 ```bash
-./gradlew :hkj-benchmarks:jmh -Pincludes=".*IOPathBenchmark.*"
-./gradlew :hkj-benchmarks:jmh -Pincludes=".*AbstractionOverheadBenchmark.*"
-./gradlew :hkj-benchmarks:jmh -Pincludes=".*MemoryFootprintBenchmark.*"
+./gradlew :hkj-benchmarks:jmh -Pincludes=".*EitherPathBenchmark.*" -Pjmh.profilers=gc
+./gradlew :hkj-benchmarks:jmh -Pincludes=".*IOPathBenchmark.*" -Pjmh.profilers=gc
 ```
 
-~~~admonish example title="See Benchmark Code"
-- [IOPathBenchmark.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-benchmarks/src/jmh/java/org/higherkindedj/benchmarks/IOPathBenchmark.java) - Construction, execution, and composition overhead
-- [AbstractionOverheadBenchmark.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-benchmarks/src/jmh/java/org/higherkindedj/benchmarks/AbstractionOverheadBenchmark.java) - Raw Java vs IO vs VTask comparison
-- [MemoryFootprintBenchmark.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-benchmarks/src/jmh/java/org/higherkindedj/benchmarks/MemoryFootprintBenchmark.java) - Allocation rates under GC profiling
-- [TrampolineBenchmark.java](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-benchmarks/src/jmh/java/org/higherkindedj/benchmarks/TrampolineBenchmark.java) - Stack-safe recursion performance
-~~~
-
-~~~admonish tip title="Full Benchmark Suite"
-The `hkj-benchmarks` module's benchmark classes cover every major type in the library, not just Effect Path types. For the full picture including VTask, VStream, Either, Maybe, concurrency scaling, and Java baseline comparisons, see [Benchmarks & Performance](../benchmarks.md).
-~~~
+The `gc.alloc.rate.norm` line gives the bytes for all fifty steps. [Benchmarks & Performance](../benchmarks.md) lists every benchmark, and says how to read the results.
 
 ---
 
-## Stack Safety and Trampolining
+## Stack safety {#stack-safety-and-trampolining}
 
-The JVM does not perform Tail Call Optimisation (TCO). Every method call, including every recursive call, adds a frame to the call stack. The default stack size is typically 512KB to 1MB, which allows roughly 5,000-15,000 frames depending on frame size.
+| The code | Overflows? | Do |
+|---|---|---|
+| A long chain of `via`, `map`, and `recover` or `handleError`, on an `EitherPath`, `IOPath`, `VTaskPath` or `VResultPath` | No, at 100,000 steps | Nothing |
+| A method that calls itself inside `via` on an eager Path, such as `EitherPath` or `TryPath` | Yes, once it is deep enough | [Make the Path deferred](#the-solution-trampolinepath) |
+| The same method on an `IOPath`, `VTaskPath` or `VResultPath` | No, at 100,000 calls | Nothing |
+| A method that calls itself and uses no Path | Yes, once it is deep enough | Use a [`TrampolinePath`](../monads/trampoline_monad.md) |
+| Thousands of `guarantee` calls on one `IOPath` or `VTaskPath` | Yes, when it is run | Put one `guarantee` round the whole |
+| Thousands of `map` or `via` steps on a `StreamPath`, or of `via` steps on a `VStreamPath` | Yes, when it is run | Join the steps in one function, and pass that to one `map` or `via` |
 
-### When Path Chains Are Stack-Safe
+The length that matters is the number of steps in the chain, not the number of elements in a stream.
 
-Most Path usage is inherently stack-safe. A chain like this:
+### When recursion overflows {#when-recursion-causes-problems}
 
-<!-- verify -->
+This method counts a customer's orders. `ordersOnPage` gives the count for one page, and the method asks for the rest from inside `via`:
+
 ```java
-EitherPath<AppError, String> chain =
-    Path.<AppError, String>right(value)
-        .via(this::step1)
-        .via(this::step2)
-        .map(this::step3)
-        .recover(this::handleError);
+  // The mistake: each call waits on the stack for the count of the next page
+  static EitherPath<OrderError, Integer> countFrom(int pagesLeft) {
+    return pagesLeft == 0
+        ? Path.right(0)
+        : ordersOnPage(pagesLeft).via(n -> countFrom(pagesLeft - 1).map(rest -> n + rest));
+  }
+
 ```
 
-Each step executes and returns immediately. The chain does not recurse. Even a chain with 50 steps uses only a handful of stack frames at any point; the depth is constant, not proportional to chain length.
+An `EitherPath` runs its step at once, so no call to `countFrom` can return before the next one does.
 
-That holds for a chain built in a loop too. `IOPath` and `VTaskPath` run their steps, error handlers included, in one loop, so a chain of 100,000 runs.
+### The fix: a deferred Path {#the-solution-trampolinepath}
 
-### When Recursion Causes Problems
+A `VResultPath` holds the step instead, and takes the steps in a loop when it is run. The method keeps its shape and its typed error:
 
-The risk arises when a Path chain calls itself recursively:
-
-<!-- verify -->
 ```java
-// DANGER: recursive Path chain, will overflow for large n
-EitherPath<AppError, Integer> countdown(int n) {
-    if (n <= 0) return Path.right(0);
-    return Path.<AppError, Integer>right(n)
-        .via(x -> countdown(x - 1));  // recursive call adds a stack frame
-}
+  static VResultPath<OrderError, Integer> countLater(int pagesLeft) {
+    return pagesLeft == 0
+        ? Path.vresultRight(0)
+        : Path.vresultDefer(() -> ordersOnPage(pagesLeft).run())
+            .via(n -> countLater(pagesLeft - 1).map(rest -> n + rest));
+  }
 
-countdown(100_000);  // StackOverflowError
 ```
 
-Each call to `countdown` adds a frame. For large inputs, this exhausts the stack.
+At a hundred thousand pages, the first overflows and the second gives the count:
 
-### The Solution: TrampolinePath
-
-`TrampolinePath` converts recursive calls into a loop that uses constant stack space:
-
-<!-- verify -->
 ```java
-// SAFE: trampolined recursion, works for any depth
-TrampolinePath<Integer> countdown(int n) {
-    if (n <= 0) return TrampolinePath.done(0);
-    return TrampolinePath.defer(() -> countdown(n - 1));
-}
+    assertThatThrownBy(() -> countFrom(100_000)).isInstanceOf(StackOverflowError.class);
 
-Integer result = countdown(1_000_000).run();  // completes without overflow
+    assertThatEither(countLater(100_000).toEitherPath().run()).hasRight(5_000_000);
 ```
 
-`TrampolinePath.done(value)` signals completion. `TrampolinePath.defer(supplier)` describes the next step without executing it. The trampoline runner bounces through deferred steps in a loop, never growing the call stack.
-
-### Quick Decision Guide
-
-| Scenario | Stack-safe? | Action needed |
-|----------|------------|---------------|
-| Linear chain (`via`, `map`, `recover`) | Yes | None |
-| Bounded recursion (depth < 1,000) | Usually | None, but consider `TrampolinePath` as insurance |
-| Unbounded recursion (paginated APIs, tree traversal) | No | Use `TrampolinePath` |
-| Mutual recursion (A calls B calls A) | No | Use `TrampolinePath` |
+For a calculation that calls no service and cannot fail, use a `TrampolinePath`. [Trampoline](../monads/trampoline_monad.md) shows [how each kind of recursive call becomes a step](../monads/trampoline_monad.md#each-kind-of-call-as-a-step), and [when plain recursion is enough](../monads/trampoline_monad.md#when-to-use-trampoline).
 
 ~~~admonish tip title="See Also"
-- [TrampolinePath](../monads/trampoline_monad.md) - Creation, usage, and conversion
-- [Advanced Paths: Stack-Safe Recursion](advanced_topics.md#stack-safe-recursion-with-trampolinepath) - Where trampolining sits among the advanced Paths
-- [Safe Recursion Stack archetype](../transformers/archetypes.md#the-safe-recursion-stack) - When to reach for `TrampolinePath` in enterprise applications
-~~~
-
----
-
-~~~admonish info title="Key Takeaways"
-* **Stack traces** from Path chains are deeper but predictable. Look for your package name; the top frame is your failing logic, the next is the chain step that invoked it.
-* **Allocation overhead** is real but negligible for any application that performs I/O. Wrapper allocation costs nanoseconds; database calls cost milliseconds.
-* **Linear Path chains are stack-safe.** Only unbounded recursion needs `TrampolinePath`, which converts recursion into constant-space iteration.
-* **Honesty builds trust.** These are the real trade-offs. For the vast majority of production workloads, they are non-issues.
+- [When Does It Run, and Where?](path_types.md#when-does-it-run): Which Paths are eager and which are deferred
 ~~~
 
 ---
