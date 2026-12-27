@@ -19235,7 +19235,7 @@ The [chapter introduction](ch_intro.md#how-the-optic-types-relate) draws how the
 
 ## Using an optic directly {#using-an-optic-directly}
 
-A raw optic carries the operations its type allows. A `Traversal` is the exception that surprises people: its reads and writes live in the `Traversals` utility rather than on the traversal itself, and it reads as a `Fold` through `asFold()`:
+A raw optic carries the operations its type allows. A `Traversal` is the exception that surprises people: it has a `modify`, which `Traversals.modify` calls, but no read of its own. Its reads live in the `Traversals` utility, and it reads as a `Fold` through `asFold()`:
 
 ``` java
     Order doubled = Traversals.modify(quantities, quantity -> quantity * 2, order);
@@ -19725,7 +19725,7 @@ A builder adds one short-lived object to what the operation allocates anyway, wh
 - **Reading, then setting, when you mean `modify`.** `OpticOps.modify(lamp, LineItemLenses.quantity(), q -> q + 1)` names the path once, and keeps the read and the write in one expression.
 - **Recomposing an optic in a loop.** Hoist the composition, as [Performance](#performance) shows.
 - **Asking `querying` for the elements.** It answers questions; `getting(...).allThrough(...)` returns the values.
-- **Expecting `modify` on a bare `Traversal`.** Its reads and writes go through the `Traversals` utility or `OpticOps`, as [Using an optic directly](optics_intro.md#using-an-optic-directly) shows. A `TraversalPath` carries `getAll` and `modifyAll` itself.
+- **Expecting `getAll` on a bare `Traversal`.** It has `modify`, but its reads go through the `Traversals` utility, `OpticOps` or `asFold()`, as [Using an optic directly](optics_intro.md#using-an-optic-directly) shows. A `TraversalPath` carries `getAll` and `modifyAll` itself.
 
 ---
 
@@ -38392,8 +38392,8 @@ The method's declared focus is held to what the traversal hands back the same wa
 
 Where the lens focus names its own type arguments outright, with no wildcard among them (a nested `List<List<?>>` still qualifies), the auto-detected composition is generated with no cast and no suppression, so javac checks it end to end. An explicit `traversal` keeps the cast, as the author's undertaking that theirs rebuilds the declared type.
 
-~~~admonish warning title="`Traversal` has no instance `modify`"
-Reads and writes through a bare `Traversal` go through the `Traversals` utility: `Traversals.getAll(traversal, source)` and `Traversals.modify(traversal, f, source)`. The instance methods are `andThen`, `filtered`, `filterBy`, `asFold`, `modifyF`, `modifyWhen` and `branch`; `asFold()` is how you reach the read side, as in `traversal.asFold().foldMap(...)`. (A `TraversalPath` from the [Focus DSL](focus_dsl.md) does carry `getAll` and `modifyAll` directly, which is often the more comfortable surface.)
+~~~admonish warning title="`Traversal` has no instance `getAll`"
+A bare `Traversal` writes with `traversal.modify(f, source)`, which `Traversals.modify(traversal, f, source)` calls. It reads through the `Traversals` utility, `Traversals.getAll(traversal, source)`, or as a `Fold`, as in `traversal.asFold().foldMap(...)`. The other instance methods are `andThen`, `filtered`, `filterBy`, `modifyF`, `modifyWhen` and `branch`. (A `TraversalPath` from the [Focus DSL](focus_dsl.md) carries both `getAll` and `modifyAll`, which is often the more comfortable surface.)
 ~~~
 
 ---
@@ -38571,7 +38571,7 @@ Start with `@ViaBuilder`: it is the pattern most generated code uses. Fall back 
 * **`@ViaBuilder` is the default choice**, and covers JOOQ, Lombok, AutoValue and Protobuf between them. Immutables generates both a builder and withers, so either strategy works there.
 * **Every name is overridable.** Getter, builder accessor, setter and build method can each be spelled out when a library's conventions differ, and `@ViaCopyAndSet(copyConstructor = ...)` picks between overloaded copy constructors.
 * **`@ThroughField` reaches into collection fields**, auto-detecting the traversal for a field declared as `List`, `Set`, `Collection`, `Map`, `Optional` or an array; a concrete container type is refused with the remedy named, and an explicit `traversal` covers it.
-* **`Traversal` reads and writes through `Traversals`**, not through a plain instance `modify`; `andThen`, `filtered`, `filterBy`, `asFold`, `modifyF`, `modifyWhen` and `branch` do live on the optic.
+* **A `Traversal` writes with its own `modify`, and reads through `Traversals` or `asFold()`.** `andThen`, `filtered`, `filterBy`, `modifyF`, `modifyWhen` and `branch` live on the optic too.
 * **Not everything needs a strategy.** A type that already implements `List`, `Map` or `Optional` works with the standard traversals for reads, though rebuilding the exact container type needs `forIterableCollecting`.
 ~~~
 
@@ -42748,9 +42748,9 @@ For a single update on a small record, the cost is unlikely to matter. For tight
 
 ### Traversal allocation {#traversal-allocation}
 
-`Traversals.modify(traversal, f, source)` over a `List<A>` allocates one new list, plus a small constant number of short-lived objects *per element*: the traversal threads each result through the `Id` applicative and an immutable cons-list before flattening. Budget O(n) allocations, not O(1). (Reads and writes on a bare `Traversal` go through the `Traversals` utility; the interface itself declares no plain read or write.) If the function returns the same value for every element (a no-op modify), the list is still rebuilt; optics do not compare references to skip rebuilding.
+`Traversal.modify(f, source)` (and `Traversals.modify`) over `forList()`, `forArray()`, `forSet()`, `forMapValues()`, `forCollection()`, `forOptional()` and `filtered()` maps directly into one new container with no applicative or cons-list per element. The eleven core composites preserve that direct path. `modifyF`, and traversals left on the default `modify`, still thread each result through the `Applicative` and an immutable cons-list before flattening. Budget O(n) allocations for the rebuilt container itself; even a no-op modify still rebuilds it, because optics do not compare references to skip rebuilding.
 
-A Focus path's `.each(EachInstances.listEach())` is `Traversals.forList()`, and `EachInstances.arrayEach()` is `Traversals.forArray()`, as `EachInstances.listEach` and `EachInstances.arrayEach` show. Both rebuild this way, in time linear in the length, into a new unmodifiable list or a new array.
+A Focus path's `.each(EachInstances.listEach())` is `Traversals.forList()`, and `EachInstances.arrayEach()` is `Traversals.forArray()`, as `EachInstances.listEach` and `EachInstances.arrayEach` show. Both rebuild in time linear in the length into a new unmodifiable list or a new array.
 
 ### What each collection optic builds {#collection-optics}
 
@@ -42758,10 +42758,10 @@ Each collection optic rebuilds its container in its own way, and several return 
 
 | Optic | What it builds | When nothing changes | Implemented in |
 |---|---|---|---|
-| `Traversals.forList()`, a Focus path's `.each(EachInstances.listEach())`, `EachInstances.arrayEach().each()` | Collects the results on an immutable cons list, then builds one new unmodifiable list, or one new array. | An empty list or array still gets a new, empty one. | `Traversals.forList`, `Traversals.forArray` |
-| `Traversals.forMapValues()` | Copies the keys and values into two lists, traverses the values, then builds one new `LinkedHashMap` in the source's order. An `IdentityHashMap` is cloned instead, once at the call and once for each map built, and its values replaced in place; a subclass of one is copied first. | An empty map still gets a new, empty map. | `Traversals.traverseMapValues` |
+| `Traversals.forList()`, a Focus path's `.each(EachInstances.listEach())`, `EachInstances.arrayEach().each()` | `modify` maps directly into one new unmodifiable list or one new array, with no applicative. `modifyF` collects the results on an immutable cons list first. | An empty list or array still gets a new, empty one. | `Traversals.forList`, `Traversals.forArray` |
+| `Traversals.forMapValues()` | `modify` copies the map once (cloning an `IdentityHashMap`) and replaces its values in place, with no applicative. `modifyF` copies the keys and values into two lists, traverses the values, then builds one new `LinkedHashMap` in the source's order (or clones an `IdentityHashMap`). | An empty map still gets a new, empty map. | `Traversals.forMapValues`, `Traversals.traverseMapValues` |
 | `Traversals.forMap(key)` | Copies the whole map to replace one value. | An absent key returns the source itself. | `Traversals.forMap` |
-| `filtered(p)`, `filterBy(query, p)` | Tests each element once, in the same pass as the update; `filterBy`'s test is a `Fold.exists`, which stops at the first queried focus that matches. | A rejected element passes through with `of`, keeping its reference. | `Traversal.filtered`, `Traversal.filterBy` |
+| `filtered(p)`, `filterBy(query, p)` | Tests each element once, in the same pass as the update; `filterBy`'s test is a `Fold.exists`, which stops at the first queried focus that matches. | A rejected element keeps its reference directly in `modify`, or passes through with `of` in `modifyF`. | `Traversal.filtered`, `Traversal.filterBy` |
 | `ListTraversals.taking(n)`, `slicing(from, to)` and the other limits | Run the function on the slice only, then copy the elements outside it by reference into one new unmodifiable list; `takingWhile` and `droppingWhile` first scan for the split point. | An empty slice returns the source itself, apart from `dropping` and `droppingLast` with `n <= 0`, which rebuild even an empty list. | `ListTraversals.slicing` |
 | `StringTraversals.chars()`, `worded()`, `lined()` | Split the string into a list, one boxed `Character` per character or a regular-expression split into words or lines, then join one new string. | A new string is joined anyway. | `StringTraversals.chars`, `StringTraversals.worded` |
 | `Traversals.partsOf(t)` | `get` collects the foci into one list through `getAll`, and `set` walks the traversal again, so a `modify` walks it twice. `sorted` and `reversed` copy that list once more, and `distinct` twice. | The traversal is still walked twice. | `Traversals.partsOf` |
@@ -43874,7 +43874,7 @@ This is the lookup table for "can a `Prism` do `getAll`? does a `Getter` have `s
 
 A `✓` means the interface **declares** the method, so you can call it directly on that optic. A blank cell means you cannot: either the operation makes no sense for that optic, or it is reachable only after a conversion. A note in the cell points at the utility class or conversion that gets you there.
 
-That distinction matters, because most optics reach most operations *eventually*. A `Lens` has no `getAll`, but `lens.asFold().getAll(source)` works; a `Traversal` has no `modify`, but `Traversals.modify(traversal, f, source)` does. The table below is about what is on the type; [Conversions](conversions.md) is about how to get from one type to another.
+That distinction matters, because most optics reach most operations *eventually*. A `Lens` has no `getAll`, but `lens.asFold().getAll(source)` works; a `Traversal` has no `set`, but `traversal.modify(a -> value, source)` writes the same value to every focus. The table below is about what is on the type; [Conversions](conversions.md) is about how to get from one type to another.
 
 One deliberate exception: `Fold` declares its own read-only `modifyF`, which runs the effects and returns the input unchanged. `Getter` extends `Fold` and inherits exactly that, so both are marked `✗` rather than `✓`. `Setter` inherits `modifyF` as an abstract obligation from `Optic`, so every concrete `Setter` implements it for real.
 
@@ -43885,14 +43885,14 @@ One deliberate exception: `Fold` declares its own read-only `modifyF`, which run
 | `getAll(S) → List<A>` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` or [`Traversals`](traversals.md) | ✓ | ✓ |   |
 | `preview(S) → Optional<A>` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | ✓ | ✓ |   |
 | `matches(S) → boolean` |   |   | ✓ | ✓ |   |   |   |   |
-| `set(A, S) → S` | ✓ |   |   | ✓ | via `Traversals.modify(t, a -> v, s)` |   |   | ✓ |
-| `modify(f, S) → S` | ✓ |   | ✓ | ✓ | via [`Traversals`](traversals.md) |   |   | ✓ |
+| `set(A, S) → S` | ✓ |   |   | ✓ | via `modify(a -> v, s)` |   |   | ✓ |
+| `modify(f, S) → S` | ✓ |   | ✓ | ✓ | ✓ |   |   | ✓ |
 | `modifyF(f, S, App) → Kind<F, S>` | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ (see note) | ✗ (see note) | ✓ |
 | `build(A) → S` |   | ✓ (`reverseGet`) | ✓ |   |   |   |   |   |
 | `foldMap(monoid, f, S) → M` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | ✓ | ✓ |   |
 | `exists`, `all`, `find`, `isEmpty`, `length` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | via `asFold()` | ✓ | ✓ |   |
 
-Three rows are worth reading twice. `Traversal` declares no plain read or write: beside `modifyF` it has `filtered`, `filterBy`, `branch` and `modifyWhen`, and every `get`, `set` and `modify` goes through [`Traversals`](traversals.md) or `asFold()`. `Iso` carries only `get`, `reverseGet` and `modifyF`: it has no `set` and no `modify` of its own, because `reverseGet` already rebuilds the whole structure from the focus; `asLens()` gives you both. And `Getter` extends `Fold`, so it inherits the entire query family, `getAll` and `preview` included; every other read-only capability in the `Fold` column applies to `Getter` too.
+Three rows are worth reading twice. `Traversal` declares one plain write, `modify`, beside `modifyF`, `filtered`, `filterBy`, `branch` and `modifyWhen`. It has no `set` and no read of its own: every read goes through [`Traversals`](traversals.md) or `asFold()`. `Iso` carries only `get`, `reverseGet` and `modifyF`: it has no `set` and no `modify` of its own, because `reverseGet` already rebuilds the whole structure from the focus; `asLens()` gives you both. And `Getter` extends `Fold`, so it inherits the entire query family, `getAll` and `preview` included; every other read-only capability in the `Fold` column applies to `Getter` too.
 
 ---
 
@@ -43902,7 +43902,7 @@ Bulk operations on `Traversal` values typically live on the `Traversals` utility
 
 | Method | Purpose |
 |---|---|
-| `Traversals.modify(t, f, S)` | Apply `f` to every focused element |
+| `Traversals.modify(t, f, S)` | Apply `f` to every focused element, as `t.modify(f, S)` does |
 | `Traversals.getAll(t, S)` | Collect every focused element into a `List` |
 | `Traversals.filtered(predicate)` | A traversal that focuses only on matching elements |
 | `Traversals.forList()` | Standard traversal over `List<A>` elements |
@@ -44607,7 +44607,7 @@ The optic types and most operation names carry over from Haskell's `lens` and Sc
 | In `lens` | In Monocle | Here |
 |---|---|---|
 | `view l s`, `s ^. l` | `lens.get(s)` | `lens.get(s)`, or `path.get(s)` |
-| `over l f s`, `s & l %~ f` | `lens.modify(f)(s)` | `lens.modify(f, s)`; a traversal has no method of its own, so `Traversals.modify(t, f, s)`, or a traversal path's `modifyAll(f, s)` |
+| `over l f s`, `s & l %~ f` | `lens.modify(f)(s)` | `lens.modify(f, s)`, `traversal.modify(f, s)`, or a traversal path's `modifyAll(f, s)` |
 | `set l b s`, `s & l .~ b` | `lens.replace(b)(s)`, which Monocle 2 called `set` | `lens.set(b, s)`, `path.set(b, s)`, or a traversal path's `setAll(b, s)` |
 | `preview l s`, `s ^? l` | `optional.getOption(s)` | `getOptional(s)` on a prism or an affine, `preview(s)` on a fold or a traversal path |
 | `review p b`, `p # b` | `prism.reverseGet(b)` | `prism.build(b)`, and `iso.reverseGet(b)` |
@@ -107584,6 +107584,7 @@ An element out of order still lands in its own window, up to a lateness you choo
 - **Generated optics leave off a type-use annotation whose value holds `*/`** ([#903](https://github.com/higher-kinded-j/higher-kinded-j/issues/903)). Generated Javadoc names the type a lens focuses, annotations and all, so a `@Pattern(regexp = "/api/*/items")` ended the comment early and the file did not compile. See [Build-time impact](../optics/production_readiness.md#build-time-impact).
 - **An `@ImportOptics` optic over a generic type another processor writes is generated in Gradle's incremental build** ([#2129](https://github.com/higher-kinded-j/higher-kinded-j/issues/2129)). It used to be refused there with a message saying the type was not itself, though a clean build generated it.
 - **An `@ImportOptics` spec waits for a supertype another processor writes** ([#2128](https://github.com/higher-kinded-j/higher-kinded-j/issues/2128)). A `@MatchWhen` focus, or what an accessor, a wither or a builder returns, may be a subtype only through such a type. The spec used to be refused as if it were not one.
+- **Traversals have a direct `modify`, so `modifyAll` allocates a third as much** ([#1984](https://github.com/higher-kinded-j/higher-kinded-j/issues/1984)). `Traversal.modify` runs without an applicative or cons-list on `forList`, `forArray`, `forSet`, `forMapValues`, `forCollection`, `forOptional`, `filtered` and the eleven core composites, cutting `ParcelFocus.packets().weight().modifyAll` over 1,000 items from 163 KB (30 µs) to 56 KB (18 µs). `TraversalLaws` now checks `modify` against `modifyF`.
 
 ---
 
