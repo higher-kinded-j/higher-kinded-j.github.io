@@ -3901,31 +3901,25 @@ The rows from `CompletableFuturePath` down are taught on the page of the type th
 
 For the everyday Paths, the same choice as a tree:
 
-```
-                             START HERE
-                                 │
-                      Can the operation fail?
-                           /          \
-                         No            Yes
-                         │              │
-                  Is the value      Do you need ALL
-                  optional?          errors at once?
-                   /     \            /          \
-                 Yes      No        Yes           No
-                  │        │         │             │
-              MaybePath  IdPath  ValidationPath    │
-                                              Is the error a
-                                              typed domain error
-                                              or an exception?
-                                               /            \
-                                            Typed        Exception
-                                             │              │
-                                      Is the work        TryPath
-                                      asynchronous?
-                                       /        \
-                                     Yes         No
-                                      │           │
-                                 VResultPath  EitherPath
+```mermaid
+flowchart TD
+    accTitle: Which everyday Path fits
+    accDescr: A value that cannot fail takes MaybePath if it can be empty, and IdPath if not. For one that can fail, collecting every error takes ValidationPath. If the first error is enough, a failure that is an exception takes TryPath. A failure that is an error type of your own takes VResultPath when the work is asynchronous, and EitherPath when it is not.
+    F{"Can the work<br/>fail?"} -->|no| M{"Can the value<br/>be empty?"}
+    M -->|yes| MP(["MaybePath"])
+    M -->|no| ID(["IdPath"])
+    F -->|yes| A{"Need every<br/>error at once?"}
+    A -->|yes| VP(["ValidationPath"])
+    A -->|no| T{"What is<br/>the error?"}
+    T -->|"a type of<br/>your own"| S{"Is the work<br/>asynchronous?"}
+    T -->|"an exception"| TP(["TryPath"])
+    S -->|yes| VR(["VResultPath"])
+    S -->|no| EP(["EitherPath"])
+
+    classDef decision fill:#e5c890,stroke:#df8e1d,color:#232634
+    classDef tier fill:#a6d189,stroke:#40a02b,color:#232634
+    class F,M,A,T,S decision
+    class MP,ID,VP,TP,VR,EP tier
 ```
 
 *The tree covers the everyday Paths that hold a result. [`IOPath`](path_io.md) and [`VTaskPath`](path_vtask.md) are the choice for work that should wait to be run.*
@@ -4870,20 +4864,18 @@ For a warning type of your own, give the `Semigroup` that combines two of them:
 
 ## The Railway View
 
-`via` runs a step on the success track. A `Right` passes straight through. A `Both` carries its warnings forward and adds any the next step gives. A `Left` leaves the track and skips the rest of the chain, and `recover` can bring it back.
+`via` runs its step on a `Right` or a `Both`. A step can succeed, succeed with a warning, or fail:
 
-<pre class="hkj-railway-diagram">
-    <span class="hkj-rail-ok"><b>Right</b>  ═══●═══════════════●═══▶  value</span>
-    <span class="hkj-rail-warn"><b>Both</b>   ═══●═══════════════●═══▶  value + warnings  (via threads and accumulates them)</span>
-    <span class="hkj-rail-warn">           via f           via g</span>
-                ╲               ╲   via returns Left
-                 ╲               ╲
-    <span class="hkj-rail-err"><b>Left</b>   ────●───────────────●───▶  fatal, f never runs</span>
-                                    │
-                               <span class="hkj-rail-ok">recover</span>   switch back to the success track
-                                    │
-    <span class="hkj-rail-ok">                                ●═══▶  recovered Right</span>
+<pre class="hkj-railway-diagram" role="img" aria-label="Three tracks: Both, Right and Left. A value that passes every step without a warning stays on the Right track to the end, and comes out as a value. At a via that warns, it moves up to the Both track, passes later steps with its warnings, and comes out as a value and its warnings. At a via that fails, it drops to the Left track, and comes out as an error. From the Left track, recover leads back to the Right track.">
+<span class="hkj-rail-warn"><b>Both</b>  ┄┄┄┄┄●┄┄┄┄●┄┄┄┄┄┄┄┄▶ value + warnings</span>
+         <span class="hkj-rail-warn">╱ warns</span>
+<span class="hkj-rail-ok"><b>Right</b> ══●═══════●═══════●═▶ value</span>
+       <span class="hkj-rail-ok">via     via     ╱ recover</span>
+                 <span class="hkj-rail-err">╲    ╱</span>
+<span class="hkj-rail-err"><b>Left</b>  ────────────●──●────▶ error</span>
 </pre>
+
+In words: a `Both` keeps its warnings, and a later step can add to them. A `Left` skips every step until a `recover`. When a step after a `Both` fails, the `Left` holds the warnings and the error together. `recover` gives a plain `Right`, so its function is the last place to read the warnings.
 
 ## Two Modes of Composition
 
@@ -9992,38 +9984,20 @@ public class ExternalServiceClient {
 }
 ```
 
+```mermaid
+sequenceDiagram
+    accTitle: One trace ID followed through two services
+    accDescr: The API gateway sends a request to the order service with the header X-Trace-ID set to abc123. The order service binds TRACE_ID to abc123. The tasks it forks read the same value. It then calls the payment service with the same header, and the payment service binds TRACE_ID to abc123 again.
+    participant G as API gateway
+    participant O as Order service
+    participant P as Payment service
+    G->>O: X-Trace-ID: abc123
+    Note over O: binds TRACE_ID, and<br/>its forked tasks read it
+    O->>P: X-Trace-ID: abc123
+    Note over P: binds TRACE_ID
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│                     Trace Propagation Flow                           │
-│                                                                      │
-│   API Gateway                                                        │
-│   ┌─────────────────────────────────────────────────────────────┐    │
-│   │ X-Trace-ID: abc123                                          │    │
-│   │ Generates or extracts trace ID from incoming request        │    │
-│   └─────────────────────┬───────────────────────────────────────┘    │
-│                         │                                            │
-│                         ▼                                            │
-│   Order Service         │                                            │
-│   ┌─────────────────────┴───────────────────────────────────────┐    │
-│   │ ScopedValue.where(TRACE_ID, "abc123")                       │    │
-│   │                                                             │    │
-│   │   ┌──────────────┐    ┌──────────────┐                      │    │
-│   │   │ Validate     │    │ Calculate    │   (forked tasks      │    │
-│   │   │ TRACE_ID=abc │    │ TRACE_ID=abc │    see these keys)   │    │
-│   │   └──────────────┘    └──────────────┘                      │    │
-│   │                                                             │    │
-│   └─────────────────────┬───────────────────────────────────────┘    │
-│                         │ HTTP call with X-Trace-ID: abc123          │
-│                         ▼                                            │
-│   Payment Service                                                    │
-│   ┌─────────────────────────────────────────────────────────────┐    │
-│   │ Extracts X-Trace-ID header                                  │    │
-│   │ ScopedValue.where(TRACE_ID, "abc123")                       │    │
-│   │ → Same trace ID continues through downstream service        │    │
-│   └─────────────────────────────────────────────────────────────┘    │
-│                                                                      │
-└──────────────────────────────────────────────────────────────────────┘
-```
+
+In words: the binding of `TRACE_ID` reaches the tasks that `Par` and `Scope` fork, and stops at the edge of the service. The header carries the ID over the network, and the next service binds it again.
 
 ---
 
@@ -11092,37 +11066,19 @@ VTask<ValidationResult> validatePaymentMethod(Order order) {
 }
 ```
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│              Security Context Propagation in Scope                   │
-│                                                                      │
-│   Authentication Filter                                              │
-│   ┌──────────────────────────────────────────────────────────────┐   │
-│   │ ScopedValue.where(PRINCIPAL, user)                           │   │
-│   │            .where(ROLES, Set.of("USER", "CUSTOMER"))         │   │
-│   │            .where(AUTH_TOKEN, "jwt-token-xyz")               │   │
-│   └──────────────────────┬───────────────────────────────────────┘   │
-│                          │                                           │
-│                          ▼                                           │
-│   Order Service                                                      │
-│   ┌──────────────────────────────────────────────────────────────┐   │
-│   │ Scope.allSucceed()                                           │   │
-│   │   │                                                          │   │
-│   │   ├── fork(validateInventory)                                │   │
-│   │   │      PRINCIPAL = user ✓                                  │   │
-│   │   │      ROLES = ["USER","CUSTOMER"] ✓                       │   │
-│   │   │                                                          │   │
-│   │   ├── fork(validatePayment)                                  │   │
-│   │   │      PRINCIPAL = user ✓                                  │   │
-│   │   │      AUTH_TOKEN = "jwt-token-xyz" ✓                      │   │
-│   │   │                                                          │   │
-│   │   └── fork(validateShipping)                                 │   │
-│   │          PRINCIPAL = user ✓                                  │   │
-│   │          Can call hasRole("CUSTOMER") ✓                      │   │
-│   │                                                              │   │
-│   └──────────────────────────────────────────────────────────────┘   │
-│                                                                      │
-└──────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    accTitle: One user, seen by every forked task
+    accDescr: The authentication filter binds PRINCIPAL, ROLES, PERMISSIONS, AUTH_TOKEN and SESSION_ID. The order service, running inside that binding, forks three tasks with Scope: the inventory check, the payment check and the shipping check. Each one sees the same user.
+    A["authentication filter:<br/>binds the user's five keys"] --> S["order service:<br/>Scope.allSucceed()"]
+    S -->|fork| I["inventory check:<br/>same user"]
+    S -->|fork| P["payment check:<br/>same user"]
+    S -->|fork| H["shipping check:<br/>same user"]
+
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
+    classDef domain fill:#a6d189,stroke:#40a02b,color:#232634
+    class A,S process
+    class I,P,H domain
 ```
 
 On an `IOPath`, a `VTaskPath` or a `VResultPath`, a retry, a bulkhead, a timeout and a circuit breaker run their work on the thread that runs the path, so they see its user too. When a controller returns a `VTaskPath` or a `VStreamPath`, the Spring Boot starter runs it on another thread and [carries the user onto it](context_request.md#a-controller-that-returns-a-path).
@@ -11509,39 +11465,26 @@ Result result = ScopedValue
     .call(() -> process.run());
 ```
 
+```mermaid
+flowchart TD
+    accTitle: What a forked task gets from each approach
+    accDescr: With ConfigContext, the parent task has the config as a parameter. A forked task's lambda can read it, but a method it calls has it only if the code passes it on. With Context, the parent task runs with a key bound, and any method a forked task calls can read it, provided the key is registered.
+    subgraph context["Context"]
+        direction TB
+        P2["parent task:<br/>the key is bound"] -->|fork| C2["forked task: any method<br/>it calls can read a<br/>registered key"]
+    end
+    subgraph config["ConfigContext"]
+        direction TB
+        P1["parent task:<br/>has the config"] -->|fork| C1["forked task: a method<br/>it calls has it only if<br/>you pass it on"]
+    end
+
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
+    classDef domain fill:#a6d189,stroke:#40a02b,color:#232634
+    class P1,P2,C1 process
+    class C2 domain
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                   Thread Propagation Comparison                     │
-│                                                                     │
-│   ConfigContext (ReaderT)              Context (ScopedValue)        │
-│   ─────────────────────                ─────────────────────        │
-│                                                                     │
-│   runWithSync(config)                  ScopedValue.where(KEY, val)  │
-│         │                                      │                    │
-│         ▼                                      ▼                    │
-│   ┌───────────┐                        ┌───────────┐                │
-│   │  Parent   │                        │  Parent   │                │
-│   │config = ✓ │                        │ KEY = ✓   │                │
-│   └─────┬─────┘                        └─────┬─────┘                │
-│         │                                    │                      │
-│    fork │ fork                          fork │ fork                 │
-│         │                                    │                      │
-│   ┌─────┴─────┐                        ┌─────┴─────┐                │
-│   │           │                        │           │                │
-│   ▼           ▼                        ▼           ▼                │
-│ ┌─────┐   ┌─────┐                  ┌─────┐   ┌─────┐                │
-│ │Child│   │Child│                  │Child│   │Child│                │
-│ │ ❌   │   │ ❌   │                  │ ✓   │   │ ✓   │                │
-│ │     │   │     │                  │KEY  │   │KEY  │                │
-│ │Must │   │Must │                  │auto │   │auto │                │
-│ │pass │   │pass │                  │     │   │     │                │
-│ └─────┘   └─────┘                  └─────┘   └─────┘                │
-│                                                                     │
-│   Children don't inherit            Children inherit automatically  │
-│   Must pass explicitly              once KEY is registered          │
-│                                                                     │
-└─────────────────────────────────────────────────────────────────────┘
-```
+
+In words: a forked task sees a registered key with nothing passed to it. A config reaches a method the task calls only as an argument.
 
 ---
 
@@ -11551,8 +11494,8 @@ Result result = ScopedValue
 
 > **"Does this value belong to the request, and to the tasks forked for it?"**
 
-If **yes** → Use `Context` with `ScopedValue`, and register its key
-If **no** → Use `ConfigContext` (or plain parameter passing)
+- **Yes**: use `Context` with `ScopedValue`, and register its key.
+- **No**: use `ConfigContext`, or pass a plain parameter. A request value that no forked task needs can go in a `Context` or a `ConfigContext`.
 
 ### Scenario-Based Recommendations
 
@@ -11571,30 +11514,22 @@ If **no** → Use `ConfigContext` (or plain parameter passing)
 
 ### Decision Flowchart
 
+```mermaid
+flowchart TD
+    accTitle: Context or ConfigContext
+    accDescr: A value that is the same for every call goes in a ConfigContext, or a plain parameter. A value that varies per request goes in a Context if forked tasks need it. If none do, either works.
+    K{"Does the value vary<br/>per request?"} -->|"no: the same<br/>for every call"| C(["ConfigContext,<br/>or a plain parameter"])
+    K -->|yes| F{"Do forked tasks<br/>need it?"}
+    F -->|yes| X(["Context"])
+    F -->|no| W(["either one"])
+
+    classDef decision fill:#e5c890,stroke:#df8e1d,color:#232634
+    classDef tier fill:#a6d189,stroke:#40a02b,color:#232634
+    class K,F decision
+    class C,X,W tier
 ```
-                    What kind of value is it?
-                              │
-              ┌───────────────┴───────────────┐
-              │                               │
-       Per-Request                    Application-Level
-       (varies per call)              (same for all calls)
-              │                               │
-              │                               ▼
-              │                        ConfigContext
-              │                     (or plain parameters)
-              │
-              ▼
-    Will you fork virtual threads?
-              │
-       ┌──────┴──────┐
-       │             │
-      Yes            No
-       │             │
-       ▼             ▼
-    Context     Either works
-                (Context for consistency,
-                 ConfigContext if already using)
-```
+
+In words: a value that is the same for every call goes in a `ConfigContext` or a plain parameter. One that varies per request goes in a `Context` when forked tasks need it. When none do, either works: keep `ConfigContext` if the code already uses it, and otherwise take `Context`, so that every request value is read the same way.
 
 ---
 
@@ -11723,34 +11658,7 @@ public class OrderController {
 }
 ```
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                    Combined Usage Pattern                           │
-│                                                                     │
-│   Application Startup                                               │
-│   ┌─────────────────────────────────────────────────────────────┐   │
-│   │  AppConfig loaded from environment/files                    │   │
-│   │  Services created with ConfigContext.runWithSync(config)    │   │
-│   └─────────────────────────────────────────────────────────────┘   │
-│                              │                                      │
-│                              ▼                                      │
-│   Per Request                                                       │
-│   ┌─────────────────────────────────────────────────────────────┐   │
-│   │  ScopedValue.where(TRACE_ID, ...)                           │   │
-│   │             .where(USER_ID, ...)                            │   │
-│   │             .where(PRINCIPAL, ...)                          │   │
-│   │             .call(() -> {                                   │   │
-│   │                 // Services use app config (injected)       │   │
-│   │                 // Operations read request context          │   │
-│   │                 // Forked tasks see the registered keys     │   │
-│   │             });                                             │   │
-│   └─────────────────────────────────────────────────────────────┘   │
-│                                                                     │
-│   ConfigContext: Application-level, passed at startup               │
-│   Context: Request-level, bound per request, registered for forks   │
-│                                                                     │
-└─────────────────────────────────────────────────────────────────────┘
-```
+The `AppConfig` is the same for every request, so it is passed in. The three keys belong to one request, so they are bound round its work. All three are registered, so the tasks that `Par` or `Scope` forks see them.
 
 ---
 
@@ -11839,7 +11747,7 @@ User user = getUserFromConfig.runWithSync(config);
 
 <!-- verify -->
 ```java
-// ❌ Bad: Request data via ConfigContext
+// ❌ Bad: Request data that forked tasks need, via ConfigContext
 ConfigContext<IOKind.Witness, RequestInfo, Response> handler =
     ConfigContext.io(info -> new Response(200));
 
@@ -11911,7 +11819,7 @@ static final ScopedValue<DatabaseUrl> DB_URL = ScopedValue.newInstance();
 >
 > — Kurt Vonnegut, *Slaughterhouse-Five*
 
-Billy Pilgrim experiences every moment of his life simultaneously; nothing is executed in sequence, everything simply *is*. A Free monad program has the same quality: every instruction, from charging a card to sending a receipt, exists simultaneously as data in a tree. No side effect has fired. No network call has been made. The entire workflow is present, inspectable, transformable. Only when an interpreter walks the tree does a single timeline, production, test, audit, or dry-run, materialise from the structure. Traditional dependency injection chooses the timeline at compile time; effect handlers let the program contain all of them at once.
+Billy Pilgrim experiences every moment of his life simultaneously; nothing is executed in sequence, everything simply *is*. A Free monad program has the same quality: its instructions, from charging a card to sending a receipt, are data in a tree, or wait inside a function the tree holds. No side effect has fired. No network call has been made. The workflow can be transformed, and inspected as far as its first unanswered step. Only when an interpreter walks the tree does a single timeline, production, test, audit, or dry-run, materialise from the structure. Traditional dependency injection chooses the timeline at compile time; effect handlers let the program contain all of them at once.
 
 ---
 
@@ -11982,31 +11890,13 @@ Higher-Kinded-J provides two core capabilities for modern Java:
 
 - **[Focus DSL / Optics](../optics/focus_dsl.md)**: Type-safe immutable data navigation. Lenses, prisms, and traversals treat data access as first-class values, eliminating the verbose copy-and-update boilerplate that Java records require.
 
-Effect Handlers open a third dimension. Where Effect Paths handle *how computations succeed or fail* and Optics handle *how data is accessed and transformed*, Effect Handlers address a different question: *how domain operations are defined, composed, and interpreted*.
+Effect Handlers open a third dimension. Each of the three answers a question of its own:
 
-```
-        Effect Path API                Focus DSL / Optics
-        ───────────────                ──────────────────
-        "How computations              "How data is accessed
-         succeed or fail"               and transformed"
-              │                              │
-              │     ┌─────────────────┐      │
-              └────▶│    Shared       │◀─────┘
-                    │   Foundations   │
-                    │                 │
-                    │  Records        │
-                    │  Sealed types   │
-                    │  Composition    │
-                    └────────┬────────┘
-                             │
-                    ┌────────▼────────┐
-                    │ Effect Handlers │
-                    │                 │
-                    │ "How domain     │
-                    │  operations are │
-                    │  interpreted"   │
-                    └─────────────────┘
-```
+| Capability | The question it answers |
+|---|---|
+| Effect Path API | How does a computation succeed or fail? |
+| Focus DSL and optics | How is nested data read and changed? |
+| Effect Handlers | Which operations does the domain have, and what does each one do when it runs? |
 
 ~~~admonish note title="A Complementary Capability"
 Effect Paths and Optics remain the primary entry points for most Higher-Kinded-J users. Effect Handlers are for teams that need multi-interpretation workflows: services where the same business logic must run in production, test, dry-run, and audit modes without code duplication. If your service has a single execution mode and straightforward testing needs, you may not need effect handlers at all.
@@ -12043,23 +11933,25 @@ public sealed interface PaymentGatewayOp<A>
 
 Each record carries its parameters (the data the operation needs) and a *continuation function* `k` that transforms the result. When you chain these operations together using `flatMap`, you build a tree:
 
-```
-       FlatMapped
-       ╱        ╲
-  Suspend       λ(risk) → FlatMapped
-  [FraudCheck]              ╱        ╲
-                       Suspend       λ(balance) → ...
-                       [GetBalance]
-                                         ╲
-                                     Suspend     → Pure(result)
-                                     [Charge]
-```
+<pre class="hkj-ascii-diagram" role="img" aria-label="A program as a tree of three nested FlatMapped nodes, for a payment that goes through. Each holds a Suspend with one operation, and a function that takes its answer and builds the rest. The operations are CheckTransaction, whose answer is the risk, then GetBalance, whose answer is the balance, then Charge, whose answer is the result. The last function gives Pure of the result.">
+FlatMapped
+├─ Suspend: CheckTransaction
+└─ risk ->
+   FlatMapped
+   ├─ Suspend: GetBalance
+   └─ balance ->
+      FlatMapped
+      ├─ Suspend: Charge
+      └─ result -> Pure(result)
+</pre>
+
+In words: a `Suspend` holds one operation, and `Pure` a finished result. A `FlatMapped` joins an operation to the function that builds the rest from its answer. These are the first three calls of `processPayment`, for a payment that goes through. After a high risk or a low balance, that function builds a different rest, with no `Charge` in it. Until an answer arrives, only the first call can be seen.
 
 This tree is the program. It is an ordinary Java data structure. No side effect has occurred. The tree records *what* the program intends to do, not *how* to do it.
 
 Because the program is data, you can:
 
-- **Inspect it** before execution: count the number of external calls, identify error recovery points, estimate cost
+- **Inspect it** before execution: count its operations, identify error recovery points, estimate cost. A count is a lower bound, as [Program Analysis](effect_handlers.md#program-analysis) explains
 - **Transform it** by composing interpreters: wrap every operation with audit logging, add retry logic
 - **Interpret it** in different modes: production (real services), testing (pure values), quoting (fee estimation), auditing (record every step)
 
@@ -12170,26 +12062,23 @@ For quick-reference definitions, see the [Effect Handlers glossary entries](../g
 
 The *functional core / imperative shell* pattern applies directly:
 
-```
-┌───────────────────────────────────────────────────┐
-│              Spring Controller                    │
-│              (imperative shell)                   │
-│                                                   │
-│   Chooses interpreter based on context:           │
-│   - Production: IO interpreters                   │
-│   - Quote mode: Id interpreters with fee calc     │
-│   - Testing:    Id interpreters with fixed values │
-│                                                   │
-│   ┌───────────────────────────────────────────┐   │
-│   │         Free Monad Program                │   │
-│   │         (functional core)                 │   │
-│   │                                           │   │
-│   │   Pure business logic                     │   │
-│   │   No side effects                         │   │
-│   │   Uses Optics for data navigation         │   │
-│   │   Uses Effect Paths for error handling    │   │
-│   └───────────────────────────────────────────┘   │
-└───────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    accTitle: One Free program inside a Spring controller that picks its interpreters
+    accDescr: A Spring controller, the imperative shell, holds a Free program, the functional core, which is business logic with no side effects. The controller runs the program with interpreters it picks. In production they are IO interpreters that call the real services. For a quote they are Id interpreters that only work out the fee and charge nothing. Outside the controller, a test runs the same program with Id interpreters that give fixed values.
+    subgraph shell["The imperative shell: a controller picks the interpreters"]
+        subgraph core["The functional core: a Free program"]
+            P["business logic,<br/>with no side effects"]
+        end
+        P -->|"in production"| IO["IO interpreters:<br/>the real services"]
+        P -->|"for a quote"| Q["Id interpreters:<br/>work out the fee only"]
+    end
+    P -->|"in a test"| T["Id interpreters:<br/>fixed values"]
+
+    classDef domain fill:#a6d189,stroke:#40a02b,color:#232634
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
+    class P domain
+    class IO,Q,T process
 ```
 
 The Free program is the functional core: pure, testable, inspectable. The Spring controller is the imperative shell that selects the interpreter and executes the result. Optics handle data navigation within the program; Effect Paths handle error propagation at the edges.
@@ -12577,28 +12466,19 @@ On the typed-error carriers the combinators are **railway-aware**: a business `L
 
 ## Which pattern do you need?
 
-```mermaid
-flowchart TD
-    accTitle: Which resilience pattern fits the failure
-    accDescr: Occasional transient blips, from the network, a failover or contention, call for Retry with backoff and jitter. A dependency that stays down for minutes at a time calls for a Circuit Breaker, layered with Retry as Combined Patterns shows. One slow dependency that starves everything else of capacity calls for a Bulkhead. Callers that wait forever on unbounded latency call for a Timeout, which Combined Patterns covers. A multi-step operation that fails halfway through calls for a Saga, which compensates the completed steps.
-    Q{"What is failing,<br/>and how?"}
-    Q -->|"occasional transient blips:<br/>network, failover, contention"| R(["Retry, with backoff<br/>and jitter"])
-    Q -->|"a dependency stays down<br/>for minutes at a time"| CB(["Circuit Breaker<br/>(layered with Retry:<br/>see Combined Patterns)"])
-    Q -->|"one slow dependency starves<br/>everything else of capacity"| B(["Bulkhead"])
-    Q -->|"callers wait forever<br/>on unbounded latency"| T(["Timeout<br/>(in Combined Patterns)"])
-    Q -->|"a multi-step operation<br/>fails halfway through"| S(["Saga: compensate the<br/>completed steps"])
-
-    classDef decision fill:#e5c890,stroke:#df8e1d,color:#232634
-    classDef tier fill:#a6d189,stroke:#40a02b,color:#232634
-    class Q decision
-    class R,CB,B,T,S tier
-```
+| What is failing, and how? | Reach for |
+|---|---|
+| Occasional transient blips: the network, a failover, contention | [Retry](retry.md), with backoff and jitter |
+| A dependency stays down for minutes at a time | [Circuit Breaker](circuit_breaker.md), [layered with Retry](combined.md) |
+| One slow dependency starves everything else of capacity | [Bulkhead](bulkhead.md) |
+| Callers wait forever on unbounded latency | [Timeout](combined.md), in Combined Patterns |
+| A multi-step operation fails halfway through | [Saga](saga.md), which compensates the completed steps |
 
 A critical dependency usually needs several at once; [Combined Patterns](combined.md) layers them in the correct order with one builder.
 
 ## How to read this chapter
 
-[Retry](retry.md) is the 80% case: most transient failure is solved there, and the page introduces the policy vocabulary the other patterns reuse. Read [Combined Patterns](combined.md) before shipping anything critical, because the *ordering* of layered patterns changes their meaning. In between, the decision flow above routes you to [Circuit Breaker](circuit_breaker.md), [Bulkhead](bulkhead.md), or [Saga](saga.md) as a failure mode calls for them.
+[Retry](retry.md) is the 80% case: most transient failure is solved there, and the page introduces the policy vocabulary the other patterns reuse. Read [Combined Patterns](combined.md) before shipping anything critical, because the *ordering* of layered patterns changes their meaning. In between, [Which pattern do you need?](#which-pattern-do-you-need) sends you to [Circuit Breaker](circuit_breaker.md), [Bulkhead](bulkhead.md), or [Saga](saga.md) as a failure mode calls for them.
 
 ---
 
@@ -12752,15 +12632,13 @@ The whole loop, drawn once:
 ```mermaid
 flowchart TD
     accTitle: What Retry does with each attempt's outcome
-    accDescr: Each attempt runs and has one of five outcomes. A Right is returned, and no retry is needed. A Left the predicate does not select is returned unchanged, as a business answer. An exception the policy does not match is rethrown at once, and so is an open circuit's rejection the policy reads no wait for. A Left the predicate selects, or a retryable exception, leads to a check for attempts left. If any are left, Retry waits as the failure's hint says, or else as the backoff strategy says, and runs the attempt again. If none are, Retry is exhausted, and gives the last Left or a RetryExhaustedException, or rethrows an open circuit's rejection as is.
+    accDescr: Each attempt runs, and its outcome leads one of three ways. A Right, or a Left the predicate does not select, is returned as it is. An exception the policy does not match is rethrown at once, and so is an open circuit's rejection that the policy reads no wait for. A Left the predicate selects, or an exception the policy matches, leads to a check for attempts left. If any are left, Retry waits as the failure's hint says, or else as the backoff strategy says, and runs the attempt again. If none are, Retry is exhausted, and gives the last Left or a RetryExhaustedException, or rethrows an open circuit's rejection as it is.
     A["run the attempt"] --> O{"outcome?"}
-    O -->|"Right"| RV(["returned:<br/>no retry needed"])
-    O -->|"Left: not selected<br/>by the predicate"| LV(["returned as-is:<br/>a business answer"])
-    O -->|"exception: not matched<br/>by the policy"| RX(["rethrown<br/>immediately"])
-    O -->|"open circuit,<br/>no wait read"| RX
-    O -->|"Left: selected, or a<br/>retryable exception"| N{"attempts<br/>left?"}
-    N -->|yes| W["wait: the failure's hint,<br/>else the backoff strategy"] --> A
-    N -->|no| X(["exhausted: the last Left, the rejection,<br/>or RetryExhaustedException"])
+    O -->|"Right, or a Left<br/>not selected"| RV(["returned<br/>as it is"])
+    O -->|"selected Left,<br/>or matched<br/>exception"| N{"attempts<br/>left?"}
+    O -->|"unmatched exception,<br/>or an open circuit<br/>with no wait read"| RX(["rethrown<br/>at once"])
+    N -->|yes| W["wait: as the failure<br/>asks, else backoff"] --> A
+    N -->|no| X(["exhausted:<br/>last Left, or<br/>an exception"])
 
     classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
     classDef decision fill:#e5c890,stroke:#df8e1d,color:#232634
@@ -12768,9 +12646,11 @@ flowchart TD
     classDef error fill:#e78284,stroke:#d20f39,color:#232634
     class A,W process
     class O,N decision
-    class RV,LV tier
+    class RV tier
     class X,RX error
 ```
+
+In words: only a `Left` the predicate selects, or an exception the policy matches, is tried again. When a [circuit breaker](circuit_breaker.md) turns the attempt away by throwing `CircuitOpenException`, the policy must also read a wait from it, as the last row says:
 
 | Outcome of an attempt | Behaviour |
 |-----------------------|-----------|
@@ -12822,23 +12702,14 @@ RetryPolicy none = RetryPolicy.noRetry();
 
 ### Choosing a Backoff Strategy {#choosing-a-backoff-strategy}
 
-```
-    Fixed           Exponential        Exponential         Linear
-    (predictable)   (aggressive)       + Jitter            (gentle)
-                                       (distributed)
+The table shows the waits between five attempts, for a first wait of 100 ms:
 
-    ──X──X──X──     ──X─X──X────X──    ──X─X───X──X────   ──X──X───X────X──
-      │  │  │         │ │  │    │        │ │   │  │         │  │   │    │
-    100 100 100     100 200 400 800    ~100 ~200 ~400 ~800  200 400 600 800
-    ms  ms  ms      ms  ms  ms  ms     ms   ms   ms   ms   ms  ms  ms  ms
-```
-
-| Strategy | Best for | Risk |
-|----------|----------|------|
-| Fixed | Known recovery time (e.g., lock contention) | Can overwhelm a recovering service |
-| Exponential | Unknown recovery time | Slow convergence for quick recoveries |
-| Exponential + Jitter | Multiple clients retrying the same service | Slightly less predictable |
-| Linear | Gentle ramp-up, moderate recovery times | Slower backoff than exponential |
+| Strategy | Waits, in ms | Best for | Risk |
+|----------|--------------|----------|------|
+| Fixed | 100, 100, 100, 100 | Known recovery time (e.g., lock contention) | Can overwhelm a recovering service |
+| Exponential | 100, 200, 400, 800 | Unknown recovery time | Slow convergence for quick recoveries |
+| Exponential + Jitter | 100, then 0 to 200, 0 to 400, 0 to 800 | Multiple clients retrying the same service | Slightly less predictable |
+| Linear | 100, 200, 300, 400 | Gentle ramp-up, moderate recovery times | Slower backoff than exponential |
 
 ### Configuration {#configuration}
 
@@ -13547,29 +13418,31 @@ A test holds it with a bulkhead of one and a gateway that is slow to answer. Whi
     assertThatEither(first.get(10, TimeUnit.SECONDS)).isRight();
 ```
 
-
 ## How It Works
 
+```mermaid
+flowchart TD
+    accTitle: What a bulkhead does with a call
+    accDescr: A call that finds a permit free runs, then gives the permit back. If none is free, maxWait is set, and that many callers are already waiting, the call is turned away at once with a BulkheadFullException. Otherwise it waits, for up to waitTimeout. If it gets a permit in that time the call runs, and if not it is turned away with the same exception.
+    C["a call arrives"] --> P{"permit<br/>free?"}
+    P -->|yes| R(["runs, then gives<br/>the permit back"])
+    P -->|no| M{"maxWait set,<br/>and reached?"}
+    M -->|yes| X(["BulkheadFullException"])
+    M -->|no| W["waits, for up to<br/>waitTimeout"]
+    W -->|"it gets a permit"| R
+    W -->|"time runs out"| X
+
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
+    classDef decision fill:#e5c890,stroke:#df8e1d,color:#232634
+    classDef tier fill:#a6d189,stroke:#40a02b,color:#232634
+    classDef error fill:#e78284,stroke:#d20f39,color:#232634
+    class C,W process
+    class P,M decision
+    class R tier
+    class X error
 ```
-    Incoming requests
-    ─────┬──────┬──────┬──────┬──────┬──────┬──────
-         │      │      │      │      │      │
-         ▼      ▼      ▼      ▼      ▼      ▼
-    ┌─────────────────────────────────────────────┐
-    │              Bulkhead (max=3)               │
-    │                                             │
-    │   ┌─────┐  ┌─────┐  ┌─────┐                 │
-    │   │ R1  │  │ R2  │  │ R3  │  ← executing    │
-    │   └─────┘  └─────┘  └─────┘                 │
-    │                                             │
-    │   ┌─────┐  ┌─────┐                          │
-    │   │ R4  │  │ R5  │  ← waiting for permit    │
-    │   └─────┘  └─────┘                          │
-    │                                             │
-    │   R6 → BulkheadFullException                │
-    │         (wait queue full or timeout)        │
-    └─────────────────────────────────────────────┘
-```
+
+In words: a call runs as soon as it has a permit. One that gets none is turned away, at once when the queue is full, or when `waitTimeout` runs out. A call that reaches the same bulkhead again, on its own thread, runs on the permit it already holds, as [One Call, One Permit](#one-call-one-permit) explains.
 
 ## A Bulkhead on a Path {#path-native-bulkheads}
 
@@ -13803,19 +13676,18 @@ A charge that times out is a different problem: nobody knows whether it happened
 ## The Flow
 
 ```mermaid
-flowchart LR
+flowchart TD
     accTitle: A saga compensating after a failed step
     accDescr: Charge Payment completes with pay-123, and Reserve Stock completes with res-456. Schedule Shipping then fails, so the completed steps are compensated, newest first. First res-456 is released, then pay-123 is refunded.
-    C["Charge Payment<br/>result: pay-123"] --> R["Reserve Stock<br/>result: res-456"] --> S["Schedule Shipping"]
-    S -->|"fails: compensate completed<br/>steps, newest first"| U1["1. Release res-456"]
-    U1 --> U2["2. Refund pay-123"]
+    C["Charge Payment<br/>gives pay-123"] --> R["Reserve Stock<br/>gives res-456"] --> S["Schedule Shipping<br/>fails"]
+    S -->|"undo, newest first"| U1["1. Release res-456"] --> U2["2. Refund pay-123"]
 
     classDef tier fill:#a6d189,stroke:#40a02b,color:#232634
     classDef error fill:#e78284,stroke:#d20f39,color:#232634
-    classDef comp fill:#8caaee,stroke:#1e66f5,color:#232634
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
     class C,R tier
     class S error
-    class U1,U2 comp
+    class U1,U2 process
 ```
 
 Key points:
@@ -14124,37 +13996,34 @@ The two endings of the charge are not the same, though they share an error here.
 
 The order in which patterns wrap the underlying call determines their behaviour. Consider retry and circuit breaker:
 
+**Correct: the breaker inside the retry.** The breaker records the outcome of each attempt. If the circuit opens, the retry stops at the first attempt it turns away.
+
+```mermaid
+flowchart LR
+    accTitle: The breaker inside the retry
+    accDescr: A retry makes three attempts. Each one goes through the circuit breaker to the service, so the breaker counts three calls.
+    R["Retry"] -->|"attempt 1"| B["Circuit breaker:<br/>counts 3 calls"]
+    R -->|"attempt 2"| B
+    R -->|"attempt 3"| B
+    B --> S["the service"]
+
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
+    class R,B,S process
 ```
-    CORRECT: Circuit breaker inside retry
-    ─────────────────────────────────────
-    Retry sees each attempt individually.
-    Circuit breaker records each attempt's outcome.
-    If the circuit opens, retry stops at the first attempt it turns away.
 
-    ┌─────────────────────────────────────────────┐
-    │ Retry                                       │
-    │   attempt 1 ──▶ ┌──────────────────┐ ──▶ ✗  │
-    │   attempt 2 ──▶ │ Circuit Breaker  │ ──▶ ✗  │
-    │   attempt 3 ──▶ │                  │ ──▶ ✓  │
-    │                 └──────────────────┘        │
-    └─────────────────────────────────────────────┘
+**Costly: the breaker outside the retry.** The breaker sees one call. When all three attempts fail, it counts one failure at most, and not three, so the circuit opens late or not at all.
 
+```mermaid
+flowchart LR
+    accTitle: The breaker outside the retry
+    accDescr: The circuit breaker sees one call, which is the whole retry. The retry makes three attempts on the service, and the breaker counts one call.
+    B["Circuit breaker:<br/>counts 1 call"] -->|"one call"| R["Retry"]
+    R -->|"attempt 1"| S["the service"]
+    R -->|"attempt 2"| S
+    R -->|"attempt 3"| S
 
-    COSTLY: Breaker outside the retry
-    ─────────────────────────────────
-    Circuit breaker sees one "call" that internally retries.
-    A single logical failure counts as one failure, not three.
-    The circuit breaker has an inaccurate picture of service health.
-
-    ┌──────────────────┐
-    │ Circuit Breaker  │
-    │  ┌──────────────────────────────────┐
-    │  │ Retry                            │
-    │  │  attempt 1 ──▶ task ──▶ ✗        │
-    │  │  attempt 2 ──▶ task ──▶ ✗        │  ── counts as
-    │  │  attempt 3 ──▶ task ──▶ ✗        │     ONE failure
-    │  └──────────────────────────────────┘
-    └──────────────────┘
+    classDef process fill:#8caaee,stroke:#1e66f5,color:#232634
+    class R,B,S process
 ```
 
 Guarding the call with one breaker on both sides of the retry, as a repository and the service that calls it may, counts as the inner guard alone does: each attempt once. [Which calls count, and when](circuit_breaker.md#which-calls-count) has the rule.
@@ -14163,30 +14032,22 @@ Guarding the call with one breaker on both sides of the retry, as a repository a
 
 `ResilienceBuilder` applies patterns in a fixed order, from outermost to innermost:
 
-```
-    ┌───────────────────────────────────────────────────────────────┐
-    │ 1. Timeout (outermost)                                        │
-    │    Cancels all of it, retries included, when time runs out    │
-    │                                                               │
-    │   ┌───────────────────────────────────────────────────────┐   │
-    │   │ 2. Bulkhead                                           │   │
-    │   │    Limits concurrent access to the protected resource │   │
-    │   │                                                       │   │
-    │   │   ┌─────────────────────────────────────────────┐     │   │
-    │   │   │ 3. Retry                                    │     │   │
-    │   │   │    Re-attempts on transient failure         │     │   │
-    │   │   │                                             │     │   │
-    │   │   │   ┌───────────────────────────────────────┐ │     │   │
-    │   │   │   │ 4. Circuit Breaker (innermost)        │ │     │   │
-    │   │   │   │    Each attempt checks circuit state  │ │     │   │
-    │   │   │   │                                       │ │     │   │
-    │   │   │   │         ┌──────────┐                  │ │     │   │
-    │   │   │   │         │   Task   │                  │ │     │   │
-    │   │   │   │         └──────────┘                  │ │     │   │
-    │   │   │   └───────────────────────────────────────┘ │     │   │
-    │   │   └─────────────────────────────────────────────┘     │   │
-    │   └───────────────────────────────────────────────────────┘   │
-    └───────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    accTitle: The four layers, outermost first
+    accDescr: Four nested boxes. The outermost is the timeout, which ends everything inside it when time runs out. Inside it is the bulkhead, which limits how many calls run at once. Inside that is the retry, which tries again after a failure. Innermost is the circuit breaker, which is asked before each attempt. Your call sits inside the circuit breaker.
+    subgraph T["Timeout, outermost: ends it all, retries included"]
+        subgraph B["Bulkhead: limits how many run at once"]
+            subgraph R["Retry: tries again after a failure"]
+                subgraph C["Circuit breaker, innermost: asked each time"]
+                    K["your call"]
+                end
+            end
+        end
+    end
+
+    classDef domain fill:#a6d189,stroke:#40a02b,color:#232634
+    class K domain
 ```
 
 On a Path, each `with*` combinator wraps everything chained before it, so **fluent order is nesting order**. Chain the layers from the innermost out: `withCircuitBreaker`, `withRetry`, `withBulkhead`, then `withTimeout`. The book writes `ResilienceBuilder` calls in the same order, though the builder accepts any. For a time limit on each attempt, set the breaker's `callTimeout`; `withTimeout` bounds the whole call.
@@ -14386,7 +14247,7 @@ List<UserProfile> profiles = Path.vstreamFromList(userIds)
 
 ## Pattern Selection Guide
 
-Not every service needs every pattern. The [chapter introduction's decision flow](ch_intro.md#which-pattern-do-you-need) chooses by failure mode; this is the same choice as a reference table:
+Not every service needs every pattern. The [chapter introduction's table](ch_intro.md#which-pattern-do-you-need) starts from what is failing. This one adds why each pattern answers it:
 
 | Failure mode | Pattern | Why |
 |-------------|---------|-----|
