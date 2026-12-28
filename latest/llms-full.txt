@@ -31766,7 +31766,7 @@ _Reach every node of a tree, whether nested in a record, flat in a table or behi
 
 ~~~admonish info title="What You'll Learn"
 - Choose between `nested`, `rows` and `reachable` from the shape your tree arrives in
-- Rewrite one component of every node of a nested record with `TreeTraversals.nested`
+- Rewrite every node of a nested record, with `TreeTraversals.nested` or from the leaves up
 - List flat rows depth-first, and rewrite a loaded subtree, with `TreeTraversals.rows`
 - Walk children found by a lookup with `TreeTraversals.reachable`, safe against a loop and limited in depth
 - Predict what each walk does with a cycle, a shared key and a very deep tree
@@ -31787,9 +31787,13 @@ A tree is a structure whose parts have the type of the whole: a category holds c
 The examples on this page use these imports:
 
 ``` java
+import static org.higherkindedj.hkt.either.EitherKindHelper.EITHER;
+
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.higherkindedj.hkt.either.Either;
+import org.higherkindedj.hkt.either.EitherMonad;
 import org.higherkindedj.optics.Fold;
 import org.higherkindedj.optics.Traversal;
 import org.higherkindedj.optics.indexed.IndexedTraversal;
@@ -31850,7 +31854,7 @@ The compiler accepts a function that prunes or adds children, and `nested` repla
             catalogue);
 ```
 
-To change the children of one node, modify through the `children` lens. To change the tree's shape at every level, use [`TreeTraversals.transform`](#nested-function-contract), which keeps the children your function returns.
+To change the children of one node, modify through the `children` lens. To change the tree's shape at every level, [rewrite it from the leaves up](#rewriting-bottom-up).
 ~~~
 
 ---
@@ -31973,6 +31977,101 @@ A plain walk hands your function the node alone. Each factory has an indexed for
 
 An indexed form takes the same arguments as its plain one and visits the same nodes in the same order. The trail is an index like a list's position, so `imodify`, `filterIndex` and `findWithIndex` work as [Indexed Optics](indexed_optics.md) shows. For example, `everyNode.filterIndex(trail -> trail.depth() == 1)` focuses the root's children.
 
+---
+
+## Rewriting from the leaves up {#rewriting-bottom-up}
+
+Sometimes a parent must see its rewritten children, as when a folder's total is worked out from its children's totals. Three functions on `TreeTraversals` rewrite a nested record that way. None of them is an optic.
+
+| You want | Use | Your function gives |
+|---|---|---|
+| One pass, with a plain function | `transform(children, f, root)` | The new node |
+| One pass, with an effect at each node | `transformM(children, f, root, monad)` | An effect holding the new node |
+| Rules applied until none fires | `rewrite(children, rule, root)` | The new node, or empty to leave it |
+
+### With an effect
+
+Use `transformM` where the new node needs something that can fail, or comes from a service or a counter. Here each category takes its label from a lookup:
+
+``` java
+    // stands in for a service that knows each category's label
+    Map<String, String> labels =
+        Map.of(
+            "all", "Everything",
+            "garden", "Garden",
+            "tools", "Tools",
+            "seeds", "Seeds",
+            "home", "Home",
+            "lighting", "Lighting");
+
+    Either<String, CategoryNode> labelled =
+        EITHER.narrow(
+            TreeTraversals.transformM(
+                CategoryNodeLenses.children(),
+                node ->
+                    EITHER.widen(
+                        labels.containsKey(node.name())
+                            ? Either.right(
+                                new CategoryNode(labels.get(node.name()), node.children()))
+                            : Either.left("no label for " + node.name())),
+                catalogue,
+                EitherMonad.<String>instance()));
+    // a Right holding the relabelled tree, or a Left naming the first category with no label
+```
+
+The effects run children first, and siblings in list order. With `Either` or `Optional`, the first failure ends the walk, and your function is not called again.
+
+### Until no rule fires
+
+Use `rewrite` where one change can make room for another. The rule returns the new node, or `Optional.empty()` to leave the node as it is:
+
+``` java
+    CategoryNode catalogue =
+        new CategoryNode(
+            "all",
+            List.of(
+                new CategoryNode(
+                    "garden",
+                    List.of(
+                        new CategoryNode("tools", List.of()),
+                        new CategoryNode("archive", List.of()))),
+                new CategoryNode("home", List.of(new CategoryNode("lighting", List.of())))));
+
+    CategoryNode pruned =
+        TreeTraversals.rewrite(
+            CategoryNodeLenses.children(),
+            node -> {
+              List<CategoryNode> kept =
+                  node.children().stream()
+                      .filter(child -> !child.name().equals("archive"))
+                      .toList();
+              if (kept.size() < node.children().size()) {
+                // first rule: drop an archive
+                return Optional.of(new CategoryNode(node.name(), kept));
+              }
+              if (kept.size() == 1) {
+                // second rule: join a category to its only sub-category
+                CategoryNode only = kept.getFirst();
+                return Optional.of(
+                    new CategoryNode(node.name() + "/" + only.name(), only.children()));
+              }
+              return Optional.empty();
+            },
+            catalogue);
+    // all, holding garden/tools and home/lighting
+```
+
+Dropping the archive leaves `garden` with one sub-category, so the second rule then fires on it. When a rule fires, `rewrite` first rewrites the children of the result. Then it tries the rule on the result again.
+
+~~~admonish warning title="A rule that cycles or grows for ever never returns"
+- **Say "leave it" with `Optional.empty()`.** A rule that returns the node it was given throws an `IllegalArgumentException`.
+- **Nothing else stops a rule.** One that swaps two names back and forth never returns, and nor does one that always adds a child.
+- **Keep the rule pure.** A node that is finished is not offered to it again, even where a later result holds it.
+- **Finished nodes stay in memory.** `rewrite` keeps each one until it returns, even one that a later rule drops.
+~~~
+
+---
+
 ~~~admonish tip title="You can ship now"
 You can list or rewrite every node of a nested record, indent a listing by depth, list table rows depth-first and rewrite a loaded subtree, and walk a lookup without fear of a loop. The rest of this page is for when you need the precise contracts.
 ~~~
@@ -32020,7 +32119,15 @@ A key function must not give null either, in `rows` or in `reachable`. Both thro
 
 ### How deep can a tree be? {#tree-depth}
 
-All three walks keep their own stack, so the depth of a tree is bounded by memory and not by the thread's stack. `nested` and `rows` then combine their effects as `forList()` does over a list of the same length, so an applicative that is safe over a long list is safe here. A nested record's own `equals`, `hashCode` and `toString` still recurse, so comparing or printing a very deep tree can overflow where walking it does not.
+All three walks keep their own stack, so the depth of a tree is bounded by memory and not by the thread's stack. The rewrites differ only where an effect is involved:
+
+| Function | What a deep tree costs |
+|---|---|
+| `nested`, `rows` | Memory. Their effects combine as `forList()` combines a list of the same length, so an applicative that is safe over a long list is safe here |
+| `reachable`, `transform`, `rewrite` | Memory |
+| `transformM` | What the monad's `flatMap` costs. The binds nest only as deep as the logarithm of the number of nodes, so `VStream` is safe. `Stream` is not: Java's own `Stream.flatMap` overflows on a long chain of calls |
+
+A nested record's own `equals`, `hashCode` and `toString` still recurse, so comparing or printing a very deep tree can overflow where walking it does not.
 
 ### Does my function see a node's depth? {#tree-node-depth}
 
@@ -32050,6 +32157,7 @@ Unmodifiable ones, as from `Traversals.forList()`:
 * **`nested` and `rows` write as well as read**: a write keeps the tree's shape and the list's order
 * **`reachable` only reads**: a lookup has nowhere to write children back, so its type is `Fold`
 * **The indexed forms add a `Trail`**: each node's depth, and its ancestors from the root down
+* **`transform`, `transformM` and `rewrite` go from the leaves up**: a parent sees its rewritten children
 * **No depth overflows a walk, and neither `rows` nor `reachable` loops**: `rows` focuses each row once, `reachable` visits each key once, and all three keep their own stack
 ~~~
 
@@ -44656,7 +44764,7 @@ Monocle's `Optional` is this library's `Affine`, a name chosen so it never reads
 | `filtered p` | `Traversals.filtered(p)`, `traversal.filtered(p)`, or `.filter(p)` on a path |
 | `partsOf t` | `Traversals.partsOf(t)` |
 | `taking n`, `dropping n` | `ListTraversals.taking(n)`, `ListTraversals.dropping(n)`, on a list only; `taking n t` in `lens` limits any traversal |
-| `universe`, from `Plated` | `TreeTraversals.nested(children)`, given the lens onto a node's children. It is a traversal, where `universe` gives a list. There is no `Plated` type class. `transform` is `TreeTraversals.transform(children, f, root)`, a function and not an optic, and `rewrite` has no equivalent |
+| `universe`, from `Plated` | `TreeTraversals.nested(children)`, given the lens onto a node's children. It is a traversal, where `universe` gives a list. There is no `Plated` type class. `transform`, `transformM` and `rewrite` are [functions on `TreeTraversals`](tree_traversals.md#rewriting-bottom-up), not optics. `rewrite` refuses a rule that returns the node it was given |
 | `itraversed`, `iover`, `itoListOf` | `IndexedTraversals.forList()`, `IndexedTraversals.imodify(t, f, s)`, `IndexedTraversals.toIndexedList(t, s)` |
 
 [Filtered Optics](filtered_optics.md), [Limiting Traversals](limiting_traversals.md), [Tree Traversals](tree_traversals.md) and [Indexed Optics](indexed_optics.md) cover each family.
@@ -107591,6 +107699,7 @@ An element out of order still lands in its own window, up to a lateness you choo
 - **`Edits.diff` compares two full values into edits that say what changed** ([#815](https://github.com/higher-kinded-j/higher-kinded-j/issues/815)). Each field that differs becomes a `Change`: a pure `Edit` that also records its path and both values. A merge after a re-read can then share a sparse PATCH's write-back, and the changes are the audit history. See [From two full values](../optics/multi_edit.md#from-two-full-values-editsdiff).
 - **`TreeTraversals` reaches every node of a tree** ([#811](https://github.com/higher-kinded-j/higher-kinded-j/issues/811), [#1849](https://github.com/higher-kinded-j/higher-kinded-j/issues/1849), [#2045](https://github.com/higher-kinded-j/higher-kinded-j/issues/2045)). `nested` traverses a record holding a list of its own type, `rows` a flat list of rows that name their parent, and `reachable` folds over a lookup's nodes, combining through `Monoid.combineAll`. None overflows the stack on a deep tree, and no cycle makes `rows` or `reachable` loop. See [Tree Traversals](../optics/tree_traversals.md).
 - **`TreeTraversals.transform` rewrites a nested tree from the leaves up** ([#1861](https://github.com/higher-kinded-j/higher-kinded-j/issues/1861)). The function sees each node holding its rewritten children, which `nested` cannot give it. It is a function beside the optics, not an optic.
+- **`TreeTraversals` can rewrite with an effect, or until no rule fires** ([#1851](https://github.com/higher-kinded-j/higher-kinded-j/issues/1851)). `transformM` takes each new node from an effect, children first, and stops where the monad does. `rewrite` applies a rule until it gives empty at every node, and refuses one that returns the node it was given. See [Rewriting from the leaves up](../optics/tree_traversals.md#rewriting-bottom-up).
 - **A tree walk can tell your function where each node sits** ([#1850](https://github.com/higher-kinded-j/higher-kinded-j/issues/1850)). `TreeTraversals.nestedIndexed`, `rowsIndexed` and `reachableIndexed` walk as the plain forms do, and pass a `Trail` beside each node. It gives the node's `depth()` and its `ancestors()`, root first, so an indented listing needs no recursion of your own. See [Where a node sits](../optics/tree_traversals.md#indexed-walks).
 - **`Traversals.modify` returns a non-null structure for a non-null one** ([#1095](https://github.com/higher-kinded-j/higher-kinded-j/issues/1095)), as do `sorted`, `reversed`, `distinct` and `IndexedTraversals.imodify`, so a nullness checker no longer flags reading the result.
 - **Generated optics leave off type-use annotations the classpath's version cannot take** ([#1749](https://github.com/higher-kinded-j/higher-kinded-j/issues/1749)). One leaving a member of a missing type to its default used to fail the generated file, as did one whose `@Target` leaves out `TYPE_USE` or names an `ElementType` constant this JDK lacks. Each is now left off. See [Production Readiness](../optics/production_readiness.md#build-time-impact).
@@ -107757,6 +107866,7 @@ An element out of order still lands in its own window, up to a lateness you choo
 ## Documentation {#documentation}
 
 - **The Effect Path chapter reads in order, from one service method to a whole order placed** ([#1977](https://github.com/higher-kinded-j/higher-kinded-j/pull/1977), [#2033](https://github.com/higher-kinded-j/higher-kinded-j/pull/2033), [#2054](https://github.com/higher-kinded-j/higher-kinded-j/pull/2054), [#2079](https://github.com/higher-kinded-j/higher-kinded-j/pull/2079), [#2089](https://github.com/higher-kinded-j/higher-kinded-j/pull/2089), [#2119](https://github.com/higher-kinded-j/higher-kinded-j/pull/2119), [#2133](https://github.com/higher-kinded-j/higher-kinded-j/pull/2133), [#2136](https://github.com/higher-kinded-j/higher-kinded-j/pull/2136), [#2144](https://github.com/higher-kinded-j/higher-kinded-j/pull/2144), [#2145](https://github.com/higher-kinded-j/higher-kinded-j/pull/2145), [#2153](https://github.com/higher-kinded-j/higher-kinded-j/pull/2153)). Eight pages follow one order service to a capstone over HTTP. The resilience and look-up pages and the [Effect API journey](../tutorials/effect/effect_journey.md) use it. Old addresses still work. See [How to Read This Chapter](../effect/ch_intro.md#how-to-read-this-chapter).
+- **The Actuator guide's error-rate queries give the share of requests that failed** ([#2215](https://github.com/higher-kinded-j/higher-kinded-j/pull/2215)). Each side of a ratio is now summed. Without that, Prometheus answers 1 whatever the rate. If you copied the `HighEitherErrorRate` alert or a ratio, copy it again. The security example compiles on Spring Security 7 and lets its administrator in. See the [Actuator guide](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/ACTUATOR.md).
 - **The nullness section says what a lambda over a nullable focus declares under NullAway 0.14.4** ([#2034](https://github.com/higher-kinded-j/higher-kinded-j/issues/2034)). NullAway reads such a focus as non-null where the lambda returns a generic call, as `k -> Maybe.just(...)` passed to `LensExtensions.modifyMaybe` does. See [What a nullness checker sees](../hkts/core-concepts.md#what-a-nullness-checker-sees).
 - **The `hkj-guide` skill teaches what the book now teaches** ([#2181](https://github.com/higher-kinded-j/higher-kinded-j/pull/2181)). Its recipes say where a default would hide a bug, and use the library's [circuit breaker](../resilience/circuit_breaker.md) in place of a hand-made count. It says when each Path runs, and the build checks its operator tables against the library. [The build plugins](../tooling/claude_code_skills.md) install it.
 - **The book's and the skills' compiled examples pass the HKJ checker** ([#1965](https://github.com/higher-kinded-j/higher-kinded-j/issues/1965)). The build that compiles them now runs the checker your build plugin adds, so an example shows code your build refuses only where its page says so. The glossary's [structured concurrency](../glossary/concurrency.md#structured-concurrency) example, and two in the `hkj-guide` and `hkj-spring` skills, no longer drop the work they build.
