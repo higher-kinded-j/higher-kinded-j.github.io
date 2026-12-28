@@ -52774,7 +52774,7 @@ A chained call such as `PageMappingImpl.<String>instance().build(tags)` gives Ja
     PageDto<String> again = tagPages.build(tags);
 ```
 
-Multi-parameter and bounded specs thread too (`ResultMapping<E, A>`, `RankedMapping<T extends Number>`), and a same-typed `default` leaf (`ValidatedPrism<T, T>`) is applied to each element. A threaded spec nests as well. The processor matches `Page<Integer>` against `Page<T>`, so a field of that type uses `PageMappingImpl.<Integer>instance()`, and a generic outer spec passes its own variable straight through, as `PageMappingImpl.<T>instance()`. A bounded spec nests only where each argument lies within its bound, as [A bounded spec covers only what its bounds admit](rules.md#generic-spec-bounds) says.
+Multi-parameter and bounded specs thread too (`ResultMapping<E, A>`, `RankedMapping<T extends Number>`), and a same-typed `default` leaf (`ValidatedPrism<T, T>`) is applied to each element. A threaded spec nests as well. The processor matches `Page<Integer>` against `Page<T>`, so a field of that type uses `PageMappingImpl.<Integer>instance()`, and a generic outer spec passes its own variable straight through, as `PageMappingImpl.<T>instance()`. So the pair has to name [every type parameter the spec declares](rules.md#generic-boundaries). A bounded spec nests only where each argument lies within its bound, as [A bounded spec covers only what its bounds admit](rules.md#generic-spec-bounds) says.
 
 ---
 
@@ -54338,6 +54338,7 @@ Each question links to its rule. *By design* means the behaviour or the refusal 
 | **Generic specs** | | |
 | [Can a bean or PATCH mapping use a generic type?](#generic-boundaries) | No, not even at a concrete instantiation: generic mappings are record-to-record. | not supported yet |
 | [Can a leaf, rename or marker declare its own type parameters?](#generic-boundaries) | No: the element types go on the spec's parameters. | by design |
+| [Can a spec declare a type parameter its pair never names?](#generic-boundaries) | No, unless an abstract leaf over a concrete pair needs it: nothing could bind it, so remove it. | by design |
 | [Does a bounded generic spec cover an argument outside its bound?](#generic-spec-bounds) | No: the field is refused until a spec maps that pair, or the using spec bounds its variable. | by design |
 | [Which of several specs for one pair is used?](#generic-spec-precedence) | The most specific: a spec for exactly the pair before a generic one, among your own specs or a dependency's. | by design |
 | [Can a generic sealed hierarchy be mapped?](#generic-boundaries) | No, not even at a concrete instantiation: model it as a record. | not supported yet |
@@ -55247,6 +55248,8 @@ An element-mapped spec's `of(...)` takes one `ValidatedPrism` per abstract leaf,
 | a bean-shaped wire or an `UpdateSpec` mapping | refused even at a concrete instantiation, not supported yet |
 | a generic sealed hierarchy (`sealed interface Result<E, A>`) | refused even at a concrete instantiation, not supported yet |
 | a raw use, a raw *nested* argument, or a wildcard | diagnosed |
+| a type parameter neither side of the pair names (`CircleMapping<T>` over `Circle` and `CircleDto`), or that only another's bound names | [refused](compiler_errors.md#type-parameter-not-in-the-pair), since a use of the spec binds its parameters from the pair |
+| the same, on a spec over two concrete types with an abstract leaf | accepted, for a caller that passes the prism, as `CustomerMappingImpl.<Object>of(prism)`: no nest, dispatch or merge can use the spec |
 | an array argument (`Page<String[]>`) | concrete: it maps, and unifies structurally at nested use sites |
 | a primitive array against an array of the spec's parameter (`Page<int[]>` against `Page<T[]>`) | not covered, since no type argument is a primitive: the field has [no usable source](compiler_errors.md#no-usable-source) until a spec maps that pair |
 | an argument outside a bound of the spec's parameter (`Page<String>` against `NumberPageMapping<T extends Number>`) | not covered, as [A bounded spec covers only what its bounds admit](#generic-spec-bounds) says |
@@ -55632,6 +55635,7 @@ When the processor cannot write correct code for a spec, it refuses at compile t
 | The message says | What it means |
 |---|---|
 | [`is generic, which a … does not support yet`](#generic-bean-or-patch) | A bean, PATCH or sealed mapping is generic |
+| [`is named by neither side of its pair`](#type-parameter-not-in-the-pair) | A spec declares a type parameter its pair never names |
 | [`needs a generic spec`](#abstract-leaf-needs-a-generic-spec) | A concrete spec declares a leaf with no body |
 
 **[Merge and error envelopes](#merge-and-error-envelopes)**
@@ -55720,7 +55724,7 @@ interface AuthorMapping extends MappingSpec<Author, AuthorDto> {}
 
 A wire component's type differs from its domain counterpart's, and nothing converts between them.
 
-**Fix.** Add the method the message spells out, or put it in place of the one the message names, a `default ValidatedPrism` that parses the field: a [standard codec](codecs.md#standard-codecs) such as `StandardCodecs.uuid()`, or your own. Where one side is a primitive, the message asks for its wrapper type first. A `List` against a `Set` lands here too, because elements map only when both sides declare the same container. So does a `Page<int[]>` against a spec over `Page<T[]>`, since no type argument is a primitive: declare a spec for that pair. So does a `Page<String>` against `NumberPageMapping<T extends Number>`, whose bound refuses `String`: the message names the bound, and [A bounded spec covers only what its bounds admit](rules.md#generic-spec-bounds) says what to declare.
+**Fix.** Add the method the message spells out, or put it in place of the one the message names, a `default ValidatedPrism` that parses the field: a [standard codec](codecs.md#standard-codecs) such as `StandardCodecs.uuid()`, or your own. Where one side is a primitive, the message asks for its wrapper type first. A `List` against a `Set` lands here too, because elements map only when both sides declare the same container. So does a `Page<int[]>` against a spec over `Page<T[]>`, since no type argument is a primitive: declare a spec for that pair. So does a `Page<String>` against `NumberPageMapping<T extends Number>`, whose bound refuses `String`: the message names the bound, and [A bounded spec covers only what its bounds admit](rules.md#generic-spec-bounds) says what to declare. Where the message says nothing in the pair binds a spec's [type parameter](#type-parameter-not-in-the-pair), remove that parameter if the message says to; if not, declare a spec of your own.
 
 ```
 @GenerateMapping: target field 'CustomerDto.email' has no usable source. The types differ
@@ -57045,7 +57049,7 @@ interface StorefrontMapping extends MappingSpec<Storefront, StorefrontDto> {}
 
 A sealed pair has a domain subtype that no spec maps, so the generated switch would miss a case.
 
-**Fix.** Declare a spec for the subtype pair, in this module or in a dependency compiled with `hkj-processor`. Where the message names a spec that maps the pair but cannot take part, change that spec instead, since a second one would make the pair ambiguous.
+**Fix.** Declare a spec for the subtype pair, in this module or in a dependency compiled with `hkj-processor`. Where the message names a spec that maps the pair but cannot take part, change that spec instead, since a second one would make the pair ambiguous. The exceptions are a dependency's spec, over which your own takes precedence, and a spec with [a type parameter its pair never names](#type-parameter-not-in-the-pair) that takes its prism through `of(...)`. Declare your own for either.
 
 ```
 @GenerateMapping: permitted subtype 'com.example.Bank' of 'Payment' has no mapping spec. Sealed
@@ -58690,6 +58694,33 @@ class PageBean<T> {
 
 @GenerateMapping
 interface PageBeanMapping<T> extends MappingSpec<Page<T>, PageBean<T>> {}
+```
+~~~
+
+### `type parameter 'T' of 'X' is named by neither side of its pair` {#type-parameter-not-in-the-pair}
+
+The spec declares a type parameter that its domain and wire types never name. A mapping that uses the spec works out its type arguments from those types, so it could never find this one.
+
+**Fix.** Remove the type parameter, or name it in the pair, as `PageMapping<T>` does over `Page<T>` and `PageDto<T>`. If another parameter's bound names it, give that one a bound that does not, such as `C extends Comparable<?>`. A spec over two concrete types that takes its prism from the caller, through an abstract leaf, keeps its type parameter and is not refused.
+
+```
+@GenerateMapping: type parameter 'T' of 'CircleMapping' is named by neither side of its pair. A
+mapping, a sealed dispatch or a merge that uses a generic spec binds its type parameters from
+the pair, here (com.example.Circle, com.example.CircleDto), so nothing could bind this one, and
+none of them could use the spec. Remove 'T', or name it in the pair.
+```
+
+The rule: [The boundaries of a generic spec](rules.md#generic-boundaries).
+
+~~~admonish example title="A declaration that produces it" collapsible=true
+<!-- verify:rejects "is named by neither side of its pair" -->
+```java
+record Circle(int radius) {}
+
+record CircleDto(int radius) {}
+
+@GenerateMapping
+interface CircleMapping<T> extends MappingSpec<Circle, CircleDto> {}
 ```
 ~~~
 
@@ -107682,6 +107713,8 @@ An element out of order still lands in its own window, up to a lateness you choo
 - **A `@GenerateMerge` fill composes an element-mapped spec** ([#1133](https://github.com/higher-kinded-j/higher-kinded-j/issues/1133)). A `PageDto<ItemDto>` now fills a `Page<Item>` through `CodecPageMapping<T, TDto>` and the item's own spec, as a mapping nests it, or through a leaf over one element. It used to need a leaf that built the whole page. The spec can also [displace](#runtime-changes) one a merge used before. See [How a merge fills](../mapping/rules.md#how-a-merge-fills).
 - **A refusal over an element pair offers only a leaf the processor reads** ([#1133](https://github.com/higher-kinded-j/higher-kinded-j/issues/1133)). Inside a generic spec with several abstract leaves, a fix could name a leaf that changed nothing once added, or one that took another element's prism away. See [How an element-mapped spec nests](../mapping/rules.md#element-mapped-nesting).
 - **A generic spec that nests itself with a larger pair every time is refused, not followed for ever** ([#1133](https://github.com/higher-kinded-j/higher-kinded-j/issues/1133)). `Nest<T>` over a `Nest<Box<T>>` left javac running without end. The processor now names the spec and offers the leaf that breaks the cycle. See [How an element-mapped spec nests](../mapping/rules.md#element-mapped-nesting).
+- **A spec with a type parameter its pair never names is refused where it is declared** ([#1140](https://github.com/higher-kinded-j/higher-kinded-j/issues/1140)), which [stops the build](#build-changes). `CircleMapping<T>` over `Circle` and `CircleDto` was accepted, and a sealed mapping using it failed in generated code. Where a dependency holds such a spec, the message says why it is not used. See [The boundaries of a generic spec](../mapping/rules.md#generic-boundaries).
+- **A generic spec nested for a map's value keeps the `@Nullable` the value declares** ([#1140](https://github.com/higher-kinded-j/higher-kinded-j/issues/1140)). For a `Map<Box<X>, Box<@Nullable X>>`, the generated `build` called the spec for the key's type, and NullAway reported it. The two elements of an element-mapped spec, a map inside an `Optional` and a component of a flattened group had the same fault. Nothing changes at run time.
 - **A getter-only `List` refusal offers the fix its domain component can take** ([#1319](https://github.com/higher-kinded-j/higher-kinded-j/issues/1319)). For a raw or wildcard getter, one of its two fixes failed once followed. It now names the component's type for the getter to return, such as `List<String>`, or offers a setter where the component has the same raw or wildcard type.
 - **A spec naming another spec's `Impl` waits until that `Impl` is written** ([#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775)). A component or leaf of that type then maps as it would with the `Impl` on the classpath, or gets the processor's own message, rather than failing in generated code. Specs naming each other's `Impl` this way [stop the build](#build-changes). See [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate).
 - **A spec over a type another processor writes says why Gradle's incremental build cannot generate it** ([#1793](https://github.com/higher-kinded-j/higher-kinded-j/issues/1793), [#1828](https://github.com/higher-kinded-j/higher-kinded-j/issues/1828)). Once an unchanged class file names such a type, javac hides it. The `Impl` then went missing, or lacked what a wire bean inherits, unreported. The spec is now refused, which [stops the build](#build-changes). See [Mapping over types other processors generate](../tooling/manual_setup.md#mapping-over-types-other-processors-generate).
@@ -108000,6 +108033,8 @@ An element out of order still lands in its own window, up to a lateness you choo
 | Optics | The same with `-Xlint:rawtypes -Werror`, for such a record whose type parameter javac does not show, now generated naming it raw | The same | [#1823](https://github.com/higher-kinded-j/higher-kinded-j/issues/1823) |
 | Mapping | A `@GenerateMerge` component that an element-mapped spec covers beside the spec that filled it. The merge used to pass the element-mapped one over, and now [ranks it with the rest](../mapping/rules.md#generic-spec-precedence), so the two can be ambiguous, or the element-mapped one is chosen and nothing maps its elements | Add a leaf over the component's whole pair that returns the prism the merge used, such as `PageMappingImpl.<String>instance().asValidatedPrism()`. Where that spec has no `asValidatedPrism()`, declare a spec for exactly the pair beside the merge | [#1133](https://github.com/higher-kinded-j/higher-kinded-j/issues/1133) |
 | Mapping | A generic spec nested through itself, with a larger pair each time, that a leaf or another spec ended only after more than five returns, or after fewer where each made the pair much larger. It is now refused as [mapping itself](../mapping/rules.md#element-mapped-nesting) | Declare the leaf the message offers, in place of any the component has | [#1133](https://github.com/higher-kinded-j/higher-kinded-j/issues/1133) |
+| Mapping | A generic spec with a type parameter that neither its domain nor its wire type names, such as `CircleMapping<T>` over `Circle` and `CircleDto`. A spec over two concrete types with an abstract leaf keeps its parameter | Remove the type parameter. If the spec has no others, call `CircleMappingImpl.INSTANCE` where you called `CircleMappingImpl.<String>instance()`; if it has, drop that type argument from the call. If another parameter's bound names it, give that one a bound that does not, such as `C extends Comparable<?>`. If another spec of yours maps the same pair, delete this one instead | [#1140](https://github.com/higher-kinded-j/higher-kinded-j/issues/1140) |
+| Mapping | Where NullAway stops the build and runs with [both of its options](../hkts/core-concepts.md#what-a-nullness-checker-sees): a sparse update that reads a `JsonNullable` map into an `Optional` component, where the domain's keys and values differ only in a `@Nullable`, as in `Map<Box<String>, Box<@Nullable String>>`. The generated update now declares that `@Nullable`, and NullAway [reports what it parses](../mapping/rules.md#same-typed-containers-cross-as-copies), as it already did where the keys are of another type | Leave HKJ's generated classes out of NullAway, with `-XepOpt:NullAway:ExcludedClassAnnotations=org.higherkindedj.optics.annotations.Generated` | [#1140](https://github.com/higher-kinded-j/higher-kinded-j/issues/1140) |
 | Mapping | Specs naming each other's `Impl`, directly or through others, in a default method's signature or a type each maps | Use the spec interface as the type there, or move the name into a `static` method | [#1775](https://github.com/higher-kinded-j/higher-kinded-j/issues/1775) |
 | Optics | An `@ImportOptics` interface that lists classes and extends `OpticsSpec` through another interface. It used to import the classes, and is now read as a spec, which takes no class list | Move the class list to a `package-info.java`, or to an interface of its own | [#953](https://github.com/higher-kinded-j/higher-kinded-j/issues/953) |
 | Optics | An `@ImportOptics` spec inheriting a method that carries a strategy or hint annotation, such as `@Wither`, and returns no optic, or has parameters or type parameters of its own. It used to be left out with nothing said | Return an optic from the method and remove its parameters and type parameters, or remove the annotation | [#953](https://github.com/higher-kinded-j/higher-kinded-j/issues/953) |
