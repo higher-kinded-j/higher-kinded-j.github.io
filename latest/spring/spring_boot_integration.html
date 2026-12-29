@@ -869,7 +869,7 @@ public VStreamPath&lt;User&gt; streamUsers() {
     // Each element emitted as an SSE data: event with JSON payload
 }
 </code></pre>
-<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJhbmQiLCAiY2FycmllcyIsICJ0aGUiLCAicmVxdWVzdCdzIiwgImNvbnRleHRdKCN0aGUtcmVxdWVzdHMtY29udGV4dCIsICJvbnRvIiwgIml0IiwgInRoZSIsICJjbGllbnQiLCAiZGlzY29ubmVjdHMiXQ==" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJhbmQiLCAiY2FycmllcyIsICJ0aGUiLCAicmVxdWVzdCdzIiwgImNvbnRleHRdKCN0aGUtcmVxdWVzdHMtY29udGV4dCIsICJvbnRvIiwgIml0IiwgInRoZSIsICJjbGllbnQiLCAiZGlzY29ubmVjdHMiLCAiNyIsICJXaGVuIiwgInRoZSIsICJhcHBsaWNhdGlvbiIsICJzdGFydHMiLCAidG8iLCAic2h1dCIsICJkb3duIiwgImVhY2giLCAib3BlbiIsICJzdHJlYW0iLCAiZW5kcyIsICJ3aXRoIiwgImFuIiwgIlNTRSIsICJlcnJvciIsICJldmVudCIsICJzbyIsICJhIiwgImJyb3dzZXIncyIsICJFdmVudFNvdXJjZSIsICJjb25uZWN0cyIsICJhZ2FpbiIsICJ0byIsICJ3aGljaGV2ZXIiLCAic2VydmVyIiwgImFuc3dlcnMiLCAibmV4dCIsICJBIiwgInN0cmVhbSIsICJ0aGF0IiwgImhhcyIsICJzZW50IiwgIm5vdGhpbmciLCAicmVjZWl2ZXMiLCAiNTAzIl0=" data-since="v0.6.0"></div>
 <p><strong>Response Handling:</strong></p>
 <ol>
 <li>Controller returns <code>VStreamPath</code></li>
@@ -878,11 +878,12 @@ public VStreamPath&lt;User&gt; streamUsers() {
 <li>A completion event is sent when the stream ends</li>
 <li>On error, an SSE error event is sent</li>
 <li>If the request times out, the client disconnects or an element fails to serialise, the stream is closed, so its finalisers run</li>
+<li>When the application starts to shut down, each open stream ends with an SSE <code>error</code> event, so a browser's <code>EventSource</code> connects again to whichever server answers next. A stream that has sent nothing receives 503.</li>
 </ol>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <p>The stream serialises events on its virtual thread and hands them to a separate virtual thread for writing. The queue holds up to 32 frames, with a frame possibly being prepared and another being written. The writer flushes when the queue drains or after 32 frames, and writes the completion or error frame after the preceding events. A disconnect is detected on a write or flush, or when the container ends the request. Network buffering can allow arbitrarily many further pulls after the client leaves and before the disconnect is detected. Once stopped, the stream discards queued frames and interrupts a pull in progress. A write already in progress may finish after the request ends.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
-<p>A timeout interrupts a pull still waiting for the next element. Let that interrupt end the pull: one that catches it and waits on keeps the stream open. A client that leaves a quiet stream is noticed only when the stream next writes, so without a timeout the stream stays open until then.</p>
+<p>A timeout or a shutdown interrupts a pull still waiting for the next element. Let that interrupt end the pull: one that catches it and waits on keeps the stream open. A write already in progress is never interrupted, so a client that stops reading can still hold up shutdown. Set <code>hkj.virtual-threads.end-streams-on-shutdown</code> to <code>false</code> to let a stream that ends by itself finish. A client that leaves a quiet stream is noticed only when the stream next writes, so without a timeout the stream stays open until then.</p>
 <h4 id="parameterised-streams"><a class="header" href="#parameterised-streams">Parameterised Streams</a></h4>
 <!-- verify -->
 <pre><code class="language-java">@GetMapping(value = "/ticks", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -891,7 +892,7 @@ public VStreamPath&lt;TickEvent&gt; streamTicks(@RequestParam(defaultValue = "10
     // Infinite stream limited by take(count)
 }
 </code></pre>
-<div class="hkj-ct-mark" data-kind="new" data-run="start" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJFdmVudHMiLCAiYW4iLCAiSWQiLCAib3IiLCAiYSIsICJOYW1lIl0=" data-since="v0.6.0"></div>
 <h4 id="events-with-an-id-or-a-name"><a class="header" href="#events-with-an-id-or-a-name">Events with an Id or a Name</a></h4>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <p>An element that is Spring's <code>ServerSentEvent</code> gives its event an id, a name, a retry time or a comment. Its data is the JSON payload, so a <code>String</code> arrives in quotes:</p>
@@ -907,13 +908,15 @@ public VStreamPath&lt;ServerSentEvent&lt;User&gt;&gt; streamUserEvents() {
 <p>A browser's <code>EventSource</code> gives a named event to <code>addEventListener("user", …)</code>, not to <code>onmessage</code>, and drops an event that has no data.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <p>It also connects again when a stream ends, and is sent the whole stream again. If the stream has finished, have the page call the <code>EventSource</code>'s <code>close()</code> when the starter's <code>complete</code> event arrives. If there is more to come, have the controller method read the <code>Last-Event-ID</code> header, which holds the last id the browser saw. The retry time is how long the browser waits before it connects again.</p>
-<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <p>Leave the names <code>complete</code> and <code>error</code> to the starter, which ends a stream with them. Its <a href="declarative_http_clients.html#streaming-with-vstreampath">own client</a> completes at the first and fails at the second, and takes only the data of any other event.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
 <p><strong>Key advantages:</strong></p>
 <ul>
 <li>No WebFlux, no Reactor, no Flux: just imperative code that streams</li>
 <li>Pull-based with natural backpressure via virtual thread blocking</li>
 <li>Configurable stream timeout via <code>hkj.virtual-threads.stream-timeout-ms</code></li>
+<li>Open streams end when the application shuts down, unless <code>hkj.virtual-threads.end-streams-on-shutdown</code> is set to <code>false</code></li>
 </ul>
 <hr />
 <h3 id="eitherorboth-success-with-warnings"><a class="header" href="#eitherorboth-success-with-warnings">6. EitherOrBoth: Success with Warnings</a></h3>
@@ -1229,10 +1232,12 @@ public class AsyncConfig {
 <p>Naming the bean <code>hkjAsyncExecutor</code> also lights up the optional async-executor health indicator (see <a href="#monitoring-with-spring-boot-actuator">Monitoring</a>). The one async property the starter does read is <code>hkj.async.default-timeout-ms</code> (default: 30000), the response timeout for <code>CompletableFuturePath</code> requests.</p>
 <h3 id="virtual-thread-configuration"><a class="header" href="#virtual-thread-configuration">Virtual Thread Configuration</a></h3>
 <p>For VTaskPath and VStreamPath operations (no pool sizing needed):</p>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJlbmQtc3RyZWFtcy1vbi1zaHV0ZG93biIsICJ0cnVlIiwgIkVuZCIsICJvcGVuIiwgInN0cmVhbXMiLCAid2hlbiIsICJ0aGUiLCAiYXBwbGljYXRpb24iLCAiY2xvc2VzIl0=" data-since="v0.6.0"></div>
 <pre><code class="language-yaml">hkj:
   virtual-threads:
     default-timeout-ms: 30000          # VTaskPath response timeout (default: 30s)
     stream-timeout-ms: 60000           # VStream timeout (default: 60s, 0 = no timeout)
+    end-streams-on-shutdown: true      # End open streams when the application closes
 </code></pre>
 <p>For complete configuration options, see <a href="https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-spring/CONFIGURATION.md">hkj-spring/CONFIGURATION.md</a>.</p>
 <hr />
