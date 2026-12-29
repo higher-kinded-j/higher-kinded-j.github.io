@@ -53234,7 +53234,7 @@ The design choice is about the *hierarchy*, not the annotation:
 
 | Shape | Example | How its errors are built |
 |---|---|---|
-| **Fine-grained**: one variant per failure mode, each with its own typed fields | the market example's [`MarketError`](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/market/error/MarketError.java), used in [Building the market pipeline](../examples/market_building.md) | the generated factory, wherever the code and message are the variant's name; `EnrichmentFailed`, whose message is the lookup detail, keeps a factory of its own |
+| **Fine-grained**: one variant per failure mode, each with its own typed fields | the market example's [`MarketError`](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/market/error/MarketError.java), used in [Building the market pipeline](../examples/market_building.md) | the generated factory, wherever the code and message are the variant's name; `FeedDisconnected` and `EnrichmentFailed`, whose messages give the cause, keep factories of their own |
 | **Coarse**: one variant for a category of codes | the [Order Workflow example](../examples/examples_order.md)'s [`OrderError`](https://github.com/higher-kinded-j/higher-kinded-j/blob/main/hkj-examples/src/main/java/org/higherkindedj/example/order/error/OrderError.java) (not the one on this page), whose `CustomerError` covers `CUSTOMER_NOT_FOUND` and `CUSTOMER_SUSPENDED` | a factory of your own per code, calling `ErrorEnvelope.of(...)` with the generated `context()` builder; the generated `customerError(...)` stays public, with the code `CUSTOMER_ERROR` |
 
 Either way, the repeated envelope and the untyped `Map<String, Object>` are gone. Reach for fine-grained variants when each failure mode is distinct, and group them when a boundary treats a whole category the same way, as a downstream `switch` presenting failures by category does. Give a factory of your own a `TimeSource` parameter, so tests can fix the clock.
@@ -87416,7 +87416,7 @@ Stevenson was talking about financial markets, but the same principle applies to
 software that processes them. A pipeline you can't observe, can't compose, and can't
 reason about is one you'll never trust in production. That's why this capstone example
 doesn't just *work*; it's built so you can see exactly what each stage does, swap any
-piece out, and know that failures will not hide.
+piece out, and be told when a feed or a lookup fails.
 
 ~~~admonish info title="What You'll Learn"
 - How to build a **complete, concurrent data pipeline** from feed generation to alert dispatch
@@ -87552,14 +87552,15 @@ finish.
 
 ### Fail-Fast Error Handling
 
-Errors propagate immediately at every level:
+A failed feed or lookup costs only that feed or that tick. Any other failure stops the run:
+- If a feed fails, it ends there and is reported as a typed `MarketError`. The other feeds go on, as
+  [Step 8](market_alerts.md#step-8) shows
 - If an enrichment lookup fails, that tick becomes a typed `MarketError`, which is reported
 - If any risk calculation throws, the pipeline surfaces the error
 - If any alert channel fails, the dispatch for that alert fails
-- If any source stream errors during merge, the merged stream fails
 
-No silent failures, no swallowed exceptions. Recovery is explicit (`recoverWith`), not
-accidental.
+The pipeline and its `TickEnricher` each take a handler for the errors they report, and drop them
+silently without one. Recovery is explicit (`recoverWith`), not accidental.
 
 <div style="text-align: center; margin: 1.5em 0;">
   <a href="https://xkcd.com/2200/" target="_blank" rel="noopener">
@@ -87833,7 +87834,8 @@ How it works internally:
 1. Each source stream is consumed on its own virtual thread within one scope
 2. Elements are pushed to a shared `LinkedBlockingQueue`
 3. The consumer pulls from the queue, getting elements in true arrival order
-4. If any source fails, the error propagates immediately and other sources are cancelled
+4. If any source fails, the error propagates immediately and other sources are cancelled.
+   [Step 8](market_alerts.md#step-8) shows how to keep them going
 5. When the consumer is done (e.g. via `take()`), producers are cancelled via `close()`
 
 <!-- verify -->
@@ -87903,7 +87905,7 @@ public VTask<Either<MarketError, EnrichedTick>> enrichOne(PriceTick tick) {
         .recover(error ->
             Either.left(
                 MarketError.EnrichmentFailed.of(
-                    tick.symbol(), String.valueOf(error.getMessage()))));
+                    tick.symbol(), error.toString())));
 }
 
 // Across the stream: bounded concurrent enrichment. Failed ticks are reported through the
@@ -88407,6 +88409,32 @@ To replace one failed element with a value and carry on, map the element through
 `mapTask` and follow it with `recover(error -> recoveryValue)` instead.
 ~~~
 
+With no backup feed, the pipeline should go on with the exchanges it has left. The `merge` in
+[Step 2](market_building.md#step-2) stops every source at the first failure, so a `recoverWith` after
+it comes too late. `FeedMerger` has another `merge`, which takes an error handler. It recovers each
+feed before merging, and makes the failure the feed's last value:
+
+<!-- verify -->
+```java
+public static VStream<PriceTick> merge(
+        List<ExchangeFeed> feeds, Consumer<MarketError> onFeedError) {
+    return VStreamPar.merge(feeds.stream().map(feed -> ticksThenFailure(feed)).toList())
+        .peek(result -> result.ifLeft(onFeedError))
+        .flatMap(result -> result.fold(_ -> VStream.empty(), VStream::of));
+}
+
+private static VStream<Either<MarketError, PriceTick>> ticksThenFailure(ExchangeFeed feed) {
+    return feed.ticks()
+        .map(Either::<MarketError, PriceTick>right)
+        .recoverWith(error -> VStream.of(Either.left(
+            MarketError.FeedDisconnected.of(feed.exchange().name(), error.toString()))));
+}
+```
+
+A failed feed is now a value, as a failed lookup is in [Step 3](market_building.md#step-3). `peek`
+reports it as a typed `FeedDisconnected`, and `flatMap` leaves it out. The report comes when the
+stream reads that value, so a run that `take` ends first never makes it.
+
 ~~~admonish note title="Design Decision: Why recoverWith over retry?"
 Retry is the right strategy for **transient** failures (a single dropped packet, a brief
 overload). But exchange outages are typically **sustained**; retrying the same dead
@@ -88426,7 +88454,7 @@ describes the transformation. Nothing executes until `.toList().run()`.
 <!-- verify -->
 ```java
 public VStream<PriceTick> mergedTicks() {
-    return FeedMerger.merge(feeds).take(config.maxTicks());
+    return FeedMerger.merge(feeds, onError).take(config.maxTicks());
 }
 
 public VStream<EnrichedTick> enrichedTicks() {
@@ -88439,7 +88467,7 @@ public VStream<RiskAssessment> assessedTicks() {
 
 public VStream<AggregatedView> aggregatedViews() {
     return WindowAggregator.aggregate(
-        assessedTicks(), config.windowSize(), config.watermark(), onLateTick);
+        assessedTicks(), config.windowSize(), config.watermark(), onError);
 }
 
 public VStream<Alert> alerts() {
@@ -88499,10 +88527,14 @@ PipelineConfig config = new PipelineConfig(
     50                      // max ticks (safety valve)
 );
 
+// Hears of each feed that fails, and of each tick whose lookup fails or whose window has closed
+Consumer<MarketError> onError = error ->
+    System.err.println(error.code() + ": " + error.message() + ", " + error.context());
+
 MarketDataPipeline pipeline = new MarketDataPipeline(
-    List.of(nyse, lse, tse), enricher, riskPipeline,
-    anomalyDetector, alertDispatcher, config,
-    late -> System.err.println("Left out: " + late.context()));
+    List.of(nyse, lse, tse),
+    new TickEnricher(refData, fxService, config.enrichmentConcurrency(), onError),
+    riskPipeline, anomalyDetector, alertDispatcher, config, onError);
 
 List<Alert> alerts = pipeline.fullPipeline().toList().run();
 // Drives the entire pipeline: all stages execute lazily
@@ -88626,7 +88658,8 @@ a known-broken source.
 **I need to combine multiple live sources into a single stream.**
 Use `VStreamPar.merge`. It forks one virtual thread per source and interleaves elements
 by arrival order. Do not use `concat`; that would drain the first source completely before
-starting the second.
+starting the second. A merge stops at the first source that fails;
+[Step 8](market_alerts.md#step-8) keeps the others going.
 
 ---
 
@@ -107924,7 +107957,7 @@ An element out of order still lands in its own window, up to a lateness you choo
 - **`llms.txt` says which release to write for, and where removed APIs went** ([#1869](https://github.com/higher-kinded-j/higher-kinded-j/issues/1869)). It says to write for the release in the build file, and links the removal tables in [Upgrading](upgrading.md), as the `hkj-guide` skill now does. A release's own `llms.txt`, chapter files and page Markdown links point at that release's pages, not `/latest/`.
 - **`ConsoleProgram` in the examples gives each instruction a continuation** ([#1295](https://github.com/higher-kinded-j/higher-kinded-j/issues/1295)). Its functor's `map` ignored its function and returned the instruction unchanged, so its interpreters wrapped each result in `Free.pure` to make up for it. Now `map` composes onto the continuation, and the interpreters hand it their result, as for an `@EffectAlgebra` instruction set.
 - **The mocking interpreter in `OpticInterpretersExample` uses its stub** ([#1296](https://github.com/higher-kinded-j/higher-kinded-j/issues/1296)). Part 5 printed real balances as mocked, because the program never read through a getter and the stub was keyed by a lens no operation carried. The program now reads the balance first, and a stubbed balance sends it down the branch where the transfer fails.
-- **The market data example goes on when one exchange's feed fails** ([#2248](https://github.com/higher-kinded-j/higher-kinded-j/pull/2248)). It put `recoverWith` after `VStreamPar.merge`, which stops every source at the first failure, so one failed feed silently ended them all. `MarketDataPipeline` now puts it on each feed, before the merge. If you copied the example, move your `recoverWith` too.
+- **The market data example goes on when one exchange's feed fails, and reports it** ([#2248](https://github.com/higher-kinded-j/higher-kinded-j/pull/2248), [#2250](https://github.com/higher-kinded-j/higher-kinded-j/pull/2250)). It put `recoverWith` after `VStreamPar.merge`, which stops at the first failure, so one failed feed silently ended them all. It now recovers each feed before the merge, and reports a `FeedDisconnected`. If you copied it, move your `recoverWith` too. See [Resilient Feeds with `recoverWith`](../examples/market_alerts.md#step-8).
 - **The skills page gives lines for `AGENTS.md`** ([#1868](https://github.com/higher-kinded-j/higher-kinded-j/issues/1868)). Codex, Copilot, Cursor and Antigravity read the file. The lines tell an agent to write for the release in the build file, and where its documentation is. See [Telling an Agent Which Release to Write For](../tooling/claude_code_skills.md#agents-md).
 - **The glossary gains a VTask entry** ([#1240](https://github.com/higher-kinded-j/higher-kinded-j/issues/1240)). It says what a `VTask` is, how it differs from `IO`, and when to reach for it. See [VTask](../glossary/data-effects.md#vtask).
 ---

@@ -75,7 +75,7 @@
         <script src="../toc.js"></script>
     
 <link rel="canonical" href="https://higher-kinded-j.github.io/latest/examples/market_alerts.html">
-<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Alerts and Resilience", "url": "https://higher-kinded-j.github.io/latest/examples/market_alerts.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/examples/market_alerts.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "Neither is failure. In a live system, one exchange drops out while the others keep streaming, one alert channel times out while the rest succeed, one batch of…", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "examples", "order processing workflow", "Effect Path API", "optics", "virtual threads"], "articleSection": "Examples Gallery", "dateModified": "2026-12-27"}</script>
+<script type="application/ld+json" data-hkj="hkj-techarticle">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Alerts and Resilience", "url": "https://higher-kinded-j.github.io/latest/examples/market_alerts.html", "mainEntityOfPage": {"@type": "WebPage", "@id": "https://higher-kinded-j.github.io/latest/examples/market_alerts.html"}, "inLanguage": "en-GB", "isPartOf": {"@id": "https://higher-kinded-j.github.io/#website"}, "about": {"@id": "https://higher-kinded-j.github.io/#software"}, "author": {"@id": "https://higher-kinded-j.github.io/#author"}, "publisher": {"@id": "https://higher-kinded-j.github.io/#author"}, "description": "Neither is failure. In a live system, one exchange drops out while the others keep streaming, one alert channel times out while the rest succeed, one batch of…", "keywords": ["Higher-Kinded-J", "Java", "functional programming", "examples", "order processing workflow", "Effect Path API", "optics", "virtual threads"], "articleSection": "Examples Gallery", "dateModified": "2026-12-29"}</script>
 <link rel="alternate" type="text/markdown" href="https://higher-kinded-j.github.io/latest/examples/market_alerts.md">
 </head>
     <body>
@@ -517,6 +517,31 @@ failures, the most common failure mode for exchange feeds.</p>
 <code>mapTask</code> and follow it with <code>recover(error -&gt; recoveryValue)</code> instead.</p>
 </div>
 </div>
+<div class="hkj-ct-mark" data-kind="new" data-run="start" data-since="v0.6.0"></div>
+<p>With no backup feed, the pipeline should go on with the exchanges it has left. The <code>merge</code> in
+<a href="market_building.html#step-2">Step 2</a> stops every source at the first failure, so a <code>recoverWith</code> after
+it comes too late. <code>FeedMerger</code> has another <code>merge</code>, which takes an error handler. It recovers each
+feed before merging, and makes the failure the feed's last value:</p>
+<!-- verify -->
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<pre><code class="language-java">public static VStream&lt;PriceTick&gt; merge(
+        List&lt;ExchangeFeed&gt; feeds, Consumer&lt;MarketError&gt; onFeedError) {
+    return VStreamPar.merge(feeds.stream().map(feed -&gt; ticksThenFailure(feed)).toList())
+        .peek(result -&gt; result.ifLeft(onFeedError))
+        .flatMap(result -&gt; result.fold(_ -&gt; VStream.empty(), VStream::of));
+}
+
+private static VStream&lt;Either&lt;MarketError, PriceTick&gt;&gt; ticksThenFailure(ExchangeFeed feed) {
+    return feed.ticks()
+        .map(Either::&lt;MarketError, PriceTick&gt;right)
+        .recoverWith(error -&gt; VStream.of(Either.left(
+            MarketError.FeedDisconnected.of(feed.exchange().name(), error.toString()))));
+}
+</code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+<p>A failed feed is now a value, as a failed lookup is in <a href="market_building.html#step-3">Step 3</a>. <code>peek</code>
+reports it as a typed <code>FeedDisconnected</code>, and <code>flatMap</code> leaves it out. The report comes when the
+stream reads that value, so a run that <code>take</code> ends first never makes it.</p>
 <div id="admonition-design-decision-why-recoverwith-over-retry" class="admonition admonish-note" role="note" aria-labelledby="admonition-design-decision-why-recoverwith-over-retry-title">
 <div class="admonition-title">
 <div id="admonition-design-decision-why-recoverwith-over-retry-title">
@@ -538,9 +563,9 @@ threshold.</p>
 <p>All nine stages compose into a single lazy pipeline. Each method returns a <code>VStream</code> that
 describes the transformation. Nothing executes until <code>.toList().run()</code>.</p>
 <!-- verify -->
-<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJXaW5kb3dBZ2dyZWdhdG9yLmFnZ3JlZ2F0ZSIsICJhc3Nlc3NlZFRpY2tzIiwgImNvbmZpZy53YXRlcm1hcmsiLCAib25MYXRlVGljayJd" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJGZWVkTWVyZ2VyLm1lcmdlKGZlZWRzIiwgIm9uRXJyb3IpLnRha2UoY29uZmlnLm1heFRpY2tzIiwgIldpbmRvd0FnZ3JlZ2F0b3IuYWdncmVnYXRlIiwgImFzc2Vzc2VkVGlja3MiLCAiY29uZmlnLndhdGVybWFyayIsICJvbkVycm9yIl0=" data-since="v0.6.0"></div>
 <pre><code class="language-java">public VStream&lt;PriceTick&gt; mergedTicks() {
-    return FeedMerger.merge(feeds).take(config.maxTicks());
+    return FeedMerger.merge(feeds, onError).take(config.maxTicks());
 }
 
 public VStream&lt;EnrichedTick&gt; enrichedTicks() {
@@ -553,7 +578,7 @@ public VStream&lt;RiskAssessment&gt; assessedTicks() {
 
 public VStream&lt;AggregatedView&gt; aggregatedViews() {
     return WindowAggregator.aggregate(
-        assessedTicks(), config.windowSize(), config.watermark(), onLateTick);
+        assessedTicks(), config.windowSize(), config.watermark(), onError);
 }
 
 public VStream&lt;Alert&gt; alerts() {
@@ -602,7 +627,7 @@ public VStream&lt;Alert&gt; fullPipeline() {
 </div>
 <p>Usage:</p>
 <!-- verify -->
-<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJEdXJhdGlvbi5vZlNlY29uZHMoNSIsICJXYXRlcm1hcmsuYm91bmRlZExhdGVuZXNzKER1cmF0aW9uLm9mTWludXRlcygxIiwgIi8vIiwgImhvdyIsICJmYXIiLCAib25lIiwgImZlZWQiLCAibWF5IiwgInJ1biIsICJhaGVhZCIsICJsYXRlIiwgIlN5c3RlbS5lcnIucHJpbnRsbihcIkxlZnQiLCAib3V0IiwgIisiLCAibGF0ZS5jb250ZXh0Il0=" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="start" data-words="WyJEdXJhdGlvbi5vZlNlY29uZHMoNSIsICJXYXRlcm1hcmsuYm91bmRlZExhdGVuZXNzKER1cmF0aW9uLm9mTWludXRlcygxIiwgIi8vIiwgImhvdyIsICJmYXIiLCAib25lIiwgImZlZWQiLCAibWF5IiwgInJ1biIsICJhaGVhZCIsICIvLyIsICJIZWFycyIsICJvZiIsICJlYWNoIiwgImZlZWQiLCAidGhhdCIsICJmYWlscyIsICJhbmQiLCAib2YiLCAiZWFjaCIsICJ0aWNrIiwgIndob3NlIiwgImxvb2t1cCIsICJmYWlscyIsICJvciIsICJ3aG9zZSIsICJ3aW5kb3ciLCAiaGFzIiwgImNsb3NlZCIsICJDb25zdW1lcjxNYXJrZXRFcnJvciIsICJvbkVycm9yIiwgIj0iLCAiZXJyb3IiLCAiU3lzdGVtLmVyci5wcmludGxuKGVycm9yLmNvZGUiLCAiKyIsICIrIiwgImVycm9yLm1lc3NhZ2UiLCAiKyIsICIrIiwgImVycm9yLmNvbnRleHQiLCAibmV3IiwgIlRpY2tFbnJpY2hlcihyZWZEYXRhIiwgImZ4U2VydmljZSIsICJjb25maWcuZW5yaWNobWVudENvbmN1cnJlbmN5IiwgIm9uRXJyb3IiLCAib25FcnJvciJd" data-since="v0.6.0"></div>
 <pre><code class="language-java">PipelineConfig config = new PipelineConfig(
     8,                      // enrichment concurrency
     4,                      // risk concurrency
@@ -611,10 +636,14 @@ public VStream&lt;Alert&gt; fullPipeline() {
     50                      // max ticks (safety valve)
 );
 
+// Hears of each feed that fails, and of each tick whose lookup fails or whose window has closed
+Consumer&lt;MarketError&gt; onError = error -&gt;
+    System.err.println(error.code() + ": " + error.message() + ", " + error.context());
+
 MarketDataPipeline pipeline = new MarketDataPipeline(
-    List.of(nyse, lse, tse), enricher, riskPipeline,
-    anomalyDetector, alertDispatcher, config,
-    late -&gt; System.err.println("Left out: " + late.context()));
+    List.of(nyse, lse, tse),
+    new TickEnricher(refData, fxService, config.enrichmentConcurrency(), onError),
+    riskPipeline, anomalyDetector, alertDispatcher, config, onError);
 
 List&lt;Alert&gt; alerts = pipeline.fullPipeline().toList().run();
 // Drives the entire pipeline: all stages execute lazily
