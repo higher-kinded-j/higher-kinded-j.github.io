@@ -70938,19 +70938,20 @@ StateTuple&lt;Counter, String&gt; result = workflow.runWith(new Counter(0)).unsa
 </code></pre>
 <h3 id="virtual-thread-concurrency"><a class="header" href="#virtual-thread-concurrency">Virtual Thread Concurrency</a></h3>
 <!-- verify -->
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJydW5TYWZlIiwgInJ1blNhZmUiXQ==" data-since="v0.6.0"></div>
 <pre><code class="language-java">Try&lt;Profile&gt; result = VTaskContext
     .&lt;User&gt;of(() -&gt; userService.fetch(userId))
     .via(user -&gt; VTaskContext.of(() -&gt; profileService.fetch(user.profileId())))
     .timeout(Duration.ofSeconds(5))
     .recover(err -&gt; Profile.defaultProfile())
-    .run();
+    .runSafe();
 
 // Or with fallback chains
 Try&lt;Config&gt; config = VTaskContext
     .&lt;Config&gt;of(() -&gt; loadFromPrimary())
     .recoverWith(err -&gt; VTaskContext.of(() -&gt; loadFromSecondary()))
     .recover(err -&gt; Config.defaults())
-    .run();
+    .runSafe();
 </code></pre>
 <hr />
 <h2 id="escape-hatches-2"><a class="header" href="#escape-hatches-2">Escape Hatches</a></h2>
@@ -117806,6 +117807,11 @@ public Either&lt;DomainError, String&gt; update(
 always has. <code>ViewCarrier</code>, like <code>HttpStatusCarrier</code>, is in <code>hkj-spring-boot-http</code>, which depends on
 nothing from Spring, so an error type in a shared module can implement it.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>Errors from a mapper, rather than from Bean Validation, go the other way: <code>BindingResults.reject</code>
+puts them in the form's <code>BindingResult</code>, as <a href="spring/thymeleaf_and_htmx.html#form-errors">Thymeleaf and htmx</a>
+shows. A handler can use both, <code>toValidated</code> and then the mapper, and reject the errors of whichever
+failed: <code>reject</code> does not add an error the <code>BindingResult</code> already holds.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <div id="admonition-you-can-ship-now" class="admonition admonish-tip" role="note" aria-labelledby="admonition-you-can-ship-now-title">
 <div class="admonition-title">
 <div id="admonition-you-can-ship-now-title">
@@ -118375,6 +118381,92 @@ public record StepNotFound(int number, String viewName) implements ViewCarrier {
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <p>htmx 4 swaps every response but a 204 and a 304, so the panel for a missing step arrives at 404 and
 is swapped in like any other.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<h2 id="form-errors"><a class="header" href="#form-errors">Show a mapper's errors beside a form's fields</a></h2>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>A mapper's <code>parse</code> reports every problem with a form at once, each <code>FieldError</code> at the path of the
+field it is about. <code>BindingResults.reject</code> puts them in the <code>BindingResult</code> Spring made for the
+form, so <code>th:errors</code> shows each beside its field, as it shows Spring's own. It returns the errors it
+was given, to fit inside <code>mapLeft</code>, and the <code>Left</code> names the view that shows the form again, as
+<a href="spring/bean_validation_and_views.html#view-carrier">a <code>Left</code> that names its view</a> does:</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<pre><code class="language-java">import org.higherkindedj.hkt.either.Either;
+import org.higherkindedj.spring.thymeleaf.htmx.PageOrFragment;
+import org.higherkindedj.spring.web.validation.BindingResults;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.validation.BindingResult;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.ModelAttribute;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+
+
+  /**
+   * Books a table, or shows the form again with every error beside its field.
+   *
+   * @param form the form as posted
+   * @param result the result Spring made for the form, which gets the errors
+   * @param asked whether the request wants the whole page or the form alone
+   * @return a redirect once booked, or the form's errors and the view that shows them
+   */
+  @PostMapping
+  public Either&lt;FormRejected, String&gt; book(
+      @ModelAttribute("booking") BookingForm form, BindingResult result, PageOrFragment asked) {
+    String view = asked.view("bookings", "form"); // "bookings", or "bookings :: form"
+    return Bookings.parse(form)
+        .toEither()
+        .mapLeft(errors -&gt; new FormRejected(BindingResults.reject(result, errors), view))
+        .map(booking -&gt; "redirect:/bookings/done");
+  }
+
+</code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>A post without htmx gets the whole page back, and htmx gets the form alone, both at the 422
+<code>FormRejected</code> gives itself. The form reads each field as any Spring form does:</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<pre><code class="language-html">    &lt;form id="booking" class="panel" th:fragment="form" th:object="${booking}" method="post"
+          th:action="@{/bookings}" th:hx-post="@{/bookings}" hx-target="this" hx-swap="outerHTML"&gt;
+      &lt;ul class="label error" th:if="${#fields.hasGlobalErrors()}"&gt;
+        &lt;li th:each="problem : ${#fields.globalErrors()}" th:text="${problem}"&gt;only 2 seats are left&lt;/li&gt;
+      &lt;/ul&gt;
+      &lt;p&gt;
+        &lt;label&gt;Name &lt;input th:field="*{name}"&gt;&lt;/label&gt;
+        &lt;span class="label error" th:errors="*{name}"&gt;must not be blank&lt;/span&gt;
+      &lt;/p&gt;
+      &lt;p&gt;
+        &lt;label&gt;Email &lt;input th:field="*{email}"&gt;&lt;/label&gt;
+        &lt;span class="label error" th:errors="*{email}"&gt;expected an email address&lt;/span&gt;
+      &lt;/p&gt;
+      &lt;p th:each="guest, row : *{guests}"&gt;
+        &lt;label&gt;Guest &lt;input th:field="*{guests[__${row.index}__].name}"&gt;&lt;/label&gt;
+        &lt;label&gt;Email &lt;input th:field="*{guests[__${row.index}__].email}"&gt;&lt;/label&gt;
+        &lt;span class="label error" th:errors="*{guests[__${row.index}__].email}"&gt;expected an email address&lt;/span&gt;
+      &lt;/p&gt;
+      &lt;p&gt;
+        &lt;label&gt;Diet &lt;input th:field="*{notes[diet]}"&gt;&lt;/label&gt;
+        &lt;span class="label error" th:errors="*{notes[diet]}"&gt;at most 20 characters&lt;/span&gt;
+      &lt;/p&gt;
+      &lt;button&gt;Book&lt;/button&gt;
+    &lt;/form&gt;
+</code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<ul>
+<li><strong>A path is written as Spring writes one.</strong> The parser's <code>["guests", "0", "email"]</code> becomes
+<code>guests[0].email</code>, and <code>["notes", "diet"]</code> becomes <code>notes[diet]</code>, because <code>notes</code> is a <code>Map</code>.</li>
+<li><strong>An error about the whole booking is a global error</strong>, which <code>#fields.globalErrors()</code> lists. So
+is an error at a path the form does not have. The parser reports that only 2 seats are left at
+<code>seats</code>, a path of the booking, and the form shows "seats: only 2 seats are left".</li>
+<li><strong>A message can be replaced for one path.</strong> Every error has the code <code>invalid</code>, so
+<code>invalid.booking.notes[diet]</code> in <code>messages.properties</code> replaces the parser's message for the diet
+note. A <code>FieldError</code> has no code of its own, so a message cannot be replaced by which check failed.</li>
+<li><strong>Give a record form's lists and maps a default.</strong> A post that leaves one out gives the record a
+<code>null</code>, and <code>th:field</code> cannot read through it: Spring cannot create a value inside a record.
+<code>BookingForm</code>'s compact constructor gives each an empty one.</li>
+</ul>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>htmx 4 swaps the 422 in like any other response. htmx 2 needs 422 allowed, as
+<a href="spring/thymeleaf_and_htmx.html#the-fine-print">the fine print</a> shows, or a rejection that gives itself 200.</p>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <h2 id="run-the-showcase"><a class="header" href="#run-the-showcase">Run the showcase</a></h2>
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
@@ -125624,6 +125716,7 @@ spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.server.res
 <li><strong><code>VStreamReactive.toPublisher</code> gives one ending signal, even after a bad request</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/2222">#2222</a>). A <code>request(0)</code> called <code>onError</code> after <code>onComplete</code> or a cancel, and in the middle of a running <code>onNext</code>. It now does nothing once the subscription has ended, and otherwise waits for <code>onNext</code> to return. See <a href="release-history/unreleased.html#runtime-changes">What a running program can notice</a>.</li>
 <li><strong>A <code>VStreamReactive.toPublisher</code> subscriber gets no signal until its <code>onSubscribe</code> has returned</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/2259">#2259</a>). An element could come while <code>onSubscribe</code> was still running, and find a subscriber that was not yet set up. See <a href="release-history/unreleased.html#runtime-changes">What a running program can notice</a>.</li>
 <li><strong>An <code>@EffectAlgebra</code> operation can name a component <code>op</code>, <code>standalone</code>, <code>inject</code> or <code>functorG</code></strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/2258">#2258</a>). Each clashed with a variable in the generated Ops class, which then did not compile.</li>
+<li><strong><code>VTaskContext.run()</code> is now <code>runSafe()</code></strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1857">#1857</a>). It runs the task and gives its <code>Try</code>, where <code>run()</code> on every Effect Path hands back what the Path holds. <code>run()</code> still works, and goes in 0.8.0.</li>
 </ul>
 <hr />
 <h2 id="spring"><a class="header" href="#spring">Spring</a></h2>
@@ -125651,6 +125744,7 @@ spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.server.res
 <li><strong>A Thymeleaf template reads a <code>Validated</code> with <code>#validated</code></strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1845">#1845</a>). <code>#validated.isValid(v)</code> and <code>#validated.isInvalid(v)</code> test a <code>Validated</code>, and <code>#validated.value(v)</code> and <code>#validated.error(v)</code> read its valid value or validation error as a <code>Maybe</code>, so a template can inspect either outcome without unwrapping it in a controller. See <a href="release-history/../spring/thymeleaf_and_htmx.html#read-a-validated">Read a <code>Validated</code> with <code>#validated</code></a>.</li>
 <li><strong>A Thymeleaf element renders for one branch of a <code>Maybe</code> or an <code>Either</code></strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/862">#862</a>). <code>&lt;a hkj:just="prev : ${page.previous}"&gt;</code> reads the <code>Maybe</code> once, binds its value to <code>prev</code>, and leaves the link out when there is none. <code>hkj:nothing</code>, <code>hkj:right</code> and <code>hkj:left</code> render the other branches. See <a href="release-history/../spring/thymeleaf_and_htmx.html#render-one-branch">Render one branch with <code>hkj:just</code></a>.</li>
 <li><strong>One handler serves a page and its htmx fragment</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1985">#1985</a>). A Spring MVC handler can take a <code>PageOrFragment</code> from <code>hkj-spring-boot-thymeleaf</code>. Its <code>view("tour", "panel")</code> names the whole page for a visit and the panel alone for htmx, read from htmx's headers. The response's <code>Vary</code> names them. See <a href="release-history/../spring/thymeleaf_and_htmx.html#either-and-htmx">Return an <code>Either</code>, and let htmx swap it</a>.</li>
+<li><strong>A form shows a mapper's errors beside its fields</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/2087">#2087</a>). <code>BindingResults.reject</code>, the reverse of <code>toValidated</code>, puts each <code>FieldError</code> in the <code>BindingResult</code> Spring made for the form, so <code>th:errors</code> shows it as it shows Spring's own. A handler returns an <code>Either</code> whose <code>Left</code> names the form's view. See <a href="release-history/../spring/thymeleaf_and_htmx.html#form-errors">Show a mapper's errors beside a form's fields</a>.</li>
 <li><strong>A status outside 100 to 999 stops the application at startup</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1659">#1659</a>). A typo in <code>hkj.web.error-status-mappings</code>, or in a property that holds one status, used to start cleanly and go unreported. The context now fails, naming the key and the value. A custom <code>ErrorStatusCodeStrategy</code> outside the range fails the response, naming the error type. See <a href="release-history/../spring/spring_boot_integration.html#error-status-mapping">Error Status Mapping</a>.</li>
 <li><strong>A 4xx failure no longer logs at ERROR</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1658">#1658</a>). Every handler used to log it at ERROR with a stack trace. A 4xx failure, declared or configured, is now one WARN line naming its type, message and status, with no stack trace. A 5xx stays at ERROR. See <a href="release-history/../spring/spring_boot_integration.html#logging-a-failure">Logging a failure</a>.</li>
 <li><strong>A <code>@WebMvcTest</code> slice renders an <code>Either</code> as the running application does</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/795">#795</a>). The starter joins Spring Boot's <code>@WebMvcTest</code> and <code>@JsonTest</code> slices, so a <code>Left(NotFound)</code> in a slice test is a 404, not a 200 carrying a serialised <code>Either</code>. A <code>@WebMvcTest</code>'s <code>@ImportAutoConfiguration</code> of the three <code>Hkj*AutoConfiguration</code> classes can go. See <a href="release-history/../spring/spring_boot_integration.html#slice-testing-with-webmvctest">Slice Testing with <code>@WebMvcTest</code></a>.</li>
@@ -125883,12 +125977,13 @@ spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.server.res
 </tbody></table>
 </div>
 <h3 id="deprecated"><a class="header" href="#deprecated">Deprecated for removal in 0.8.0</a></h3>
-<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJ8IiwgIlByb2Nlc3NvclV0aWxzLnR5cGVOYW1lT2YiLCAicmVzb2x2ZWRUeXBlTmFtZU9mIiwgImFuZCIsICJ0eXBlVmFyaWFibGVPZiIsICJpbiIsICJ0aGVpciIsICJmb3JtcyIsICJ0aGF0IiwgInRha2UiLCAiRWxlbWVudHMiLCAiYW5kIiwgIm5vIiwgIlR5cGVzIiwgIjE1ODVdKGh0dHBzOi8vZ2l0aHViLmNvbS9oaWdoZXIta2luZGVkLWovaGlnaGVyLWtpbmRlZC1qL2lzc3Vlcy8xNTg1IiwgInwiLCAiVGhlIiwgInNhbWUiLCAiY2FsbCIsICJ3aXRoIiwgInRoZSIsICJyb3VuZCdzIiwgIlR5cGVzIiwgImZpcnN0IiwgIndoaWNoIiwgInJlYWRzIiwgImEiLCAiY2xhc3MiLCAidmFsdWUiLCAiYWdhaW5zdCIsICJpdHMiLCAibWVtYmVyJ3MiLCAiYm91bmQiLCAiSW4iLCAiYSIsICJnZW5lcmF0b3IiLCAiY29udGV4dC50eXBlTmFtZU9mKHR5cGUiLCAiY29udGV4dC5yZXNvbHZlZFR5cGVOYW1lT2YoYXJndW1lbnQiLCAiYW5kIiwgImNvbnRleHQudHlwZVZhcmlhYmxlT2YocGFyYW1ldGVyIiwgIm1ha2UiLCAidGhvc2UiLCAiY2FsbHMiLCAifCIsICJCeSIsICJoYW5kIiwgInwiLCAifCIsICJHZW5lcmF0aW9uQ29udGV4dCh0YXJnZXRQYWNrYWdlIiwgImVsZW1lbnRzIiwgIjE1ODVdKGh0dHBzOi8vZ2l0aHViLmNvbS9oaWdoZXIta2luZGVkLWovaGlnaGVyLWtpbmRlZC1qL2lzc3Vlcy8xNTg1IiwgInwiLCAiR2VuZXJhdGlvbkNvbnRleHQodGFyZ2V0UGFja2FnZSIsICJlbGVtZW50cyIsICJ0eXBlcyIsICJ8IiwgIkJ5IiwgImhhbmQiLCAifCIsICJ8IiwgIkhLSkluc3RhbGxTa2lsbHNUYXNrLmdldE91dHB1dERpciIsICJ0aGUiLCAiR3JhZGxlIiwgInRhc2sncyIsICJzaW5nbGUiLCAiZm9sZGVyIiwgIjE4NjhdKGh0dHBzOi8vZ2l0aHViLmNvbS9oaWdoZXIta2luZGVkLWovaGlnaGVyLWtpbmRlZC1qL2lzc3Vlcy8xODY4IiwgInwiLCAic2tpbGxzRGlycyIsICJpbiIsICJ0aGUiLCAiaGtqIiwgImJsb2NrIiwgInRvIiwgImNob29zZSIsICJ0aGUiLCAiZm9sZGVycyIsICJUbyIsICJyZWFkIiwgInRoZSIsICJmb2xkZXJzIiwgInRoZSIsICJ0YXNrIiwgIndyaXRlcyIsICJ3aXRoIiwgImEiLCAiZGVwZW5kZW5jeSIsICJvbiIsICJ0aGUiLCAiaW5zdGFsbCIsICJ0YWtlIiwgIml0cyIsICJvdXRwdXRzIiwgImZpbGVzKHRhc2tzLm5hbWVkKCdoa2pJbnN0YWxsU2tpbGxzIiwgIm9yIiwgInJlYWQiLCAiZ2V0SW5zdGFsbERpcnMiLCAiYmVzaWRlIiwgImEiLCAiZGVwZW5kc09uIiwgIlVudGlsIiwgIjAuOC4wIiwgInNldHRpbmciLCAib3V0cHV0RGlyIiwgInJlcGxhY2VzIiwgInRoZSIsICJmaXJzdCIsICJmb2xkZXIiLCAiSXQiLCAiaXMiLCAibm8iLCAibG9uZ2VyIiwgIm9uZSIsICJvZiIsICJ0aGUiLCAidGFzaydzIiwgIm91dHB1dHMiLCAic28iLCAiYSIsICJ0YXNrIiwgInRoYXQiLCAicmVhZHMiLCAiaXQiLCAiZGVwZW5kcyIsICJvbiIsICJ0aGUiLCAiaW5zdGFsbCIsICJpdHNlbGYiLCAifCIsICJCeSIsICJoYW5kIiwgInwiLCAifCIsICJJTy5GbGF0TWFwcGVkSU8iLCAiMTczOV0oaHR0cHM6Ly9naXRodWIuY29tL2hpZ2hlci1raW5kZWQtai9oaWdoZXIta2luZGVkLWovaXNzdWVzLzE3MzkiLCAifCIsICJOb3RoaW5nIiwgIklPLmZsYXRNYXAiLCAibm8iLCAibG9uZ2VyIiwgImJ1aWxkcyIsICJvbmUiLCAiYW5kIiwgIm9ubHkiLCAidGhlIiwgImxpYnJhcnkiLCAiY291bGQiLCAifCIsICJOb25lIiwgIm5lZWRlZCIsICJ8Il0=" data-since="v0.6.0"></div>
+<div class="hkj-ct-mark" data-kind="modified" data-run="solo" data-words="WyJ8IiwgIlByb2Nlc3NvclV0aWxzLnR5cGVOYW1lT2YiLCAicmVzb2x2ZWRUeXBlTmFtZU9mIiwgImFuZCIsICJ0eXBlVmFyaWFibGVPZiIsICJpbiIsICJ0aGVpciIsICJmb3JtcyIsICJ0aGF0IiwgInRha2UiLCAiRWxlbWVudHMiLCAiYW5kIiwgIm5vIiwgIlR5cGVzIiwgIjE1ODVdKGh0dHBzOi8vZ2l0aHViLmNvbS9oaWdoZXIta2luZGVkLWovaGlnaGVyLWtpbmRlZC1qL2lzc3Vlcy8xNTg1IiwgInwiLCAiVGhlIiwgInNhbWUiLCAiY2FsbCIsICJ3aXRoIiwgInRoZSIsICJyb3VuZCdzIiwgIlR5cGVzIiwgImZpcnN0IiwgIndoaWNoIiwgInJlYWRzIiwgImEiLCAiY2xhc3MiLCAidmFsdWUiLCAiYWdhaW5zdCIsICJpdHMiLCAibWVtYmVyJ3MiLCAiYm91bmQiLCAiSW4iLCAiYSIsICJnZW5lcmF0b3IiLCAiY29udGV4dC50eXBlTmFtZU9mKHR5cGUiLCAiY29udGV4dC5yZXNvbHZlZFR5cGVOYW1lT2YoYXJndW1lbnQiLCAiYW5kIiwgImNvbnRleHQudHlwZVZhcmlhYmxlT2YocGFyYW1ldGVyIiwgIm1ha2UiLCAidGhvc2UiLCAiY2FsbHMiLCAifCIsICJCeSIsICJoYW5kIiwgInwiLCAifCIsICJHZW5lcmF0aW9uQ29udGV4dCh0YXJnZXRQYWNrYWdlIiwgImVsZW1lbnRzIiwgIjE1ODVdKGh0dHBzOi8vZ2l0aHViLmNvbS9oaWdoZXIta2luZGVkLWovaGlnaGVyLWtpbmRlZC1qL2lzc3Vlcy8xNTg1IiwgInwiLCAiR2VuZXJhdGlvbkNvbnRleHQodGFyZ2V0UGFja2FnZSIsICJlbGVtZW50cyIsICJ0eXBlcyIsICJ8IiwgIkJ5IiwgImhhbmQiLCAifCIsICJ8IiwgIkhLSkluc3RhbGxTa2lsbHNUYXNrLmdldE91dHB1dERpciIsICJ0aGUiLCAiR3JhZGxlIiwgInRhc2sncyIsICJzaW5nbGUiLCAiZm9sZGVyIiwgIjE4NjhdKGh0dHBzOi8vZ2l0aHViLmNvbS9oaWdoZXIta2luZGVkLWovaGlnaGVyLWtpbmRlZC1qL2lzc3Vlcy8xODY4IiwgInwiLCAic2tpbGxzRGlycyIsICJpbiIsICJ0aGUiLCAiaGtqIiwgImJsb2NrIiwgInRvIiwgImNob29zZSIsICJ0aGUiLCAiZm9sZGVycyIsICJUbyIsICJyZWFkIiwgInRoZSIsICJmb2xkZXJzIiwgInRoZSIsICJ0YXNrIiwgIndyaXRlcyIsICJ3aXRoIiwgImEiLCAiZGVwZW5kZW5jeSIsICJvbiIsICJ0aGUiLCAiaW5zdGFsbCIsICJ0YWtlIiwgIml0cyIsICJvdXRwdXRzIiwgImZpbGVzKHRhc2tzLm5hbWVkKCdoa2pJbnN0YWxsU2tpbGxzIiwgIm9yIiwgInJlYWQiLCAiZ2V0SW5zdGFsbERpcnMiLCAiYmVzaWRlIiwgImEiLCAiZGVwZW5kc09uIiwgIlVudGlsIiwgIjAuOC4wIiwgInNldHRpbmciLCAib3V0cHV0RGlyIiwgInJlcGxhY2VzIiwgInRoZSIsICJmaXJzdCIsICJmb2xkZXIiLCAiSXQiLCAiaXMiLCAibm8iLCAibG9uZ2VyIiwgIm9uZSIsICJvZiIsICJ0aGUiLCAidGFzaydzIiwgIm91dHB1dHMiLCAic28iLCAiYSIsICJ0YXNrIiwgInRoYXQiLCAicmVhZHMiLCAiaXQiLCAiZGVwZW5kcyIsICJvbiIsICJ0aGUiLCAiaW5zdGFsbCIsICJpdHNlbGYiLCAifCIsICJCeSIsICJoYW5kIiwgInwiLCAifCIsICJJTy5GbGF0TWFwcGVkSU8iLCAiMTczOV0oaHR0cHM6Ly9naXRodWIuY29tL2hpZ2hlci1raW5kZWQtai9oaWdoZXIta2luZGVkLWovaXNzdWVzLzE3MzkiLCAifCIsICJOb3RoaW5nIiwgIklPLmZsYXRNYXAiLCAibm8iLCAibG9uZ2VyIiwgImJ1aWxkcyIsICJvbmUiLCAiYW5kIiwgIm9ubHkiLCAidGhlIiwgImxpYnJhcnkiLCAiY291bGQiLCAifCIsICJOb25lIiwgIm5lZWRlZCIsICJ8IiwgInwiLCAiVlRhc2tDb250ZXh0LnJ1biIsICIxODU3XShodHRwczovL2dpdGh1Yi5jb20vaGlnaGVyLWtpbmRlZC1qL2hpZ2hlci1raW5kZWQtai9pc3N1ZXMvMTg1NyIsICJ8IiwgInJ1blNhZmUiLCAid2hpY2giLCAiZG9lcyIsICJ0aGUiLCAic2FtZSIsICJ8IiwgIkJ5IiwgImhhbmQiLCAifCJd" data-since="v0.6.0"></div>
 <div class="table-wrapper"><table><thead><tr><th>Deprecated</th><th>Replacement</th><th>Recipe</th></tr></thead><tbody>
 <tr><td><code>ProcessorUtils.typeNameOf</code>, <code>resolvedTypeNameOf</code> and <code>typeVariableOf</code>, in their forms that take <code>Elements</code> and no <code>Types</code> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1585">#1585</a>)</td><td>The same call with the round's <code>Types</code> first, which reads a class value against its member's bound. In a generator, <code>context.typeNameOf(type)</code>, <code>context.resolvedTypeNameOf(argument)</code> and <code>context.typeVariableOf(parameter)</code> make those calls</td><td>By hand</td></tr>
 <tr><td><code>GenerationContext(targetPackage, elements)</code> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1585">#1585</a>)</td><td><code>GenerationContext(targetPackage, elements, types)</code></td><td>By hand</td></tr>
 <tr><td><code>HKJInstallSkillsTask.getOutputDir()</code>, the Gradle task's single folder (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1868">#1868</a>)</td><td><code>skillsDirs</code> in the <code>hkj</code> block to choose the folders. To read the folders the task writes, with a dependency on the install, take its outputs, <code>files(tasks.named('hkjInstallSkills'))</code>, or read <code>getInstallDirs()</code> beside a <code>dependsOn</code>. Until 0.8.0, setting <code>outputDir</code> replaces the first folder. It is no longer one of the task's outputs, so a task that reads it depends on the install itself</td><td>By hand</td></tr>
 <tr><td><code>IO.FlatMappedIO</code> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1739">#1739</a>)</td><td>Nothing: <code>IO.flatMap</code> no longer builds one, and only the library could</td><td>None needed</td></tr>
+<tr><td><code>VTaskContext.run()</code> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1857">#1857</a>)</td><td><code>runSafe()</code>, which does the same</td><td>By hand</td></tr>
 </tbody></table>
 </div>
 <hr />
