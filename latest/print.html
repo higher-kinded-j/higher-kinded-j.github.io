@@ -119681,7 +119681,7 @@ VTaskPath&lt;Either&lt;ApiError, UserDto&gt;&gt; created = users.create(body);  
 <div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <div class="table-wrapper"><table><thead><tr><th>The method</th><th>The copy</th></tr></thead><tbody>
 <tr><td>Sends <code>GET</code>, <code>HEAD</code>, <code>OPTIONS</code>, <code>TRACE</code>, <code>PUT</code> or <code>DELETE</code></td><td>Repeats it</td></tr>
-<tr><td>Sends <code>POST</code>, <code>PATCH</code>, or any other</td><td>Sends it once</td></tr>
+<tr><td>Sends <code>POST</code>, <code>PATCH</code>, or any other</td><td>Sends it once, unless <a href="spring/declarative_http_clients.html#repeating-a-call-never-sent">it was never sent</a> and you ask for that</td></tr>
 <tr><td>Names no HTTP method, at either level</td><td>Sends it once</td></tr>
 <tr><td>Takes Spring's <code>HttpMethod</code> as a parameter, or an <code>Optional</code> of one, which picks the method on each call</td><td>Sends it once</td></tr>
 <tr><td>Carries an annotation of your own that declares an attribute for the HTTP method</td><td>Sends it once, as only Spring can read that attribute</td></tr>
@@ -119758,11 +119758,59 @@ interface UserSearchApi {
 <tr><td>Does not decode, but the type has an <a href="spring/declarative_http_clients.html#undecodable-bodies"><code>@OnUndecodable</code></a> method</td><td>The error rule selects the error that method gives</td></tr>
 <tr><td>Answers a method that declares another error type, or a <code>MaybePath</code></td><td>The <code>otherwise</code> rule selects it. With no <code>otherwise</code>, never</td></tr>
 </tbody></table>
-</div><div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+</div><div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
 <ul>
 <li><strong>Allow for null components in the error rule.</strong> JSON of another shape can bind to a record, with nulls for what it lacks, and the rule then reads that record.</li>
 <li><strong>What a rule throws reaches the caller, after one request.</strong> That is so for the error rule and for the <code>otherwise</code> rule.</li>
 <li><strong>Each error response is decoded once.</strong> The call gives the error that the last one decoded into.</li>
+</ul>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<h3 id="repeating-a-call-never-sent"><a class="header" href="#repeating-a-call-never-sent">Repeating a POST that was never sent</a></h3>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>Some failures show that no server read the request, such as a refused connection. After one, a POST is as safe to send again as a GET. Give <code>withRetry</code> a fourth argument, <code>unsentPolicy</code>, to repeat a call that is not safe to repeat after those failures alone:</p>
+<!-- verify -->
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<pre><code class="language-java">UserClientApi users =
+    HkjHttpClients.withRetry(
+        userClientApi,
+        response -&gt; response.statusValue() == 503,
+        RetryPolicy.fixed(3, Duration.ofMillis(100)),   // the GET
+        RetryPolicy.fixed(3, Duration.ofMillis(100)));  // the POST, when it was never sent
+
+VTaskPath&lt;Either&lt;ApiError, UserDto&gt;&gt; created = users.create(body);
+</code></pre>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<div class="table-wrapper"><table><thead><tr><th>A POST's attempt</th><th>The copy</th></tr></thead><tbody>
+<tr><td>Is refused a connection, or cannot resolve the host</td><td>Repeats it</td></tr>
+<tr><td>Times out as it connects</td><td>Repeats it, except with Jetty or Spring's simple request factory</td></tr>
+<tr><td>Gets no pooled connection in time</td><td>Repeats it, except with Jetty</td></tr>
+<tr><td>Fails in any other way, such as a read timeout</td><td>Sends it once</td></tr>
+<tr><td>Answers with an error response</td><td>Sends it once, whatever <code>retryOn</code> selects</td></tr>
+</tbody></table>
+</div><div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<p>The exceptions are failures the client reports just as it reports a read timeout, so the copy cannot tell that the request never left.</p>
+<div class="hkj-ct-mark" data-kind="new" data-run="mid" data-since="v0.6.0"></div>
+<div id="admonition-one-call-must-send-one-request" class="admonition admonish-warning" role="note" aria-labelledby="admonition-one-call-must-send-one-request-title">
+<div class="admonition-title">
+<div id="admonition-one-call-must-send-one-request-title">
+<p>One call must send one request</p>
+</div>
+<a class="admonition-anchor-link" href="spring/declarative_http_clients.html#admonition-one-call-must-send-one-request"></a>
+</div>
+<div>
+<p>Anything that sends a second request inside one call can hide that a server read the first. The first server takes the order and redirects, the second refuses the connection, and the failure looks like that of an order never sent. The copy then sends the order again. Before you pass an <code>unsentPolicy</code>:</p>
+<ul>
+<li><strong>Turn redirects off.</strong> Set <code>spring.http.clients.redirects=dont-follow</code>, since Spring Boot's clients follow them by default.</li>
+<li><strong>Turn off HttpClient 5's own retries.</strong> Build it with <code>disableAutomaticRetries()</code>, or it sends a POST again by itself after a 503.</li>
+<li><strong>Add no interceptor that sends again.</strong> One that refreshes a token and repeats the request is an example.</li>
+</ul>
+</div>
+</div>
+<div class="hkj-ct-mark" data-kind="new" data-run="end" data-since="v0.6.0"></div>
+<ul>
+<li><strong><code>unsentPolicy</code>'s own predicate can narrow this, never widen it.</strong> A <code>retryIf</code> that selects every failure still leaves a read timeout alone.</li>
+<li><strong>A method that is safe to repeat goes by <code>retryOn</code> and <code>policy</code> alone.</strong> The <code>unsentPolicy</code> is never asked about it, and <code>retryOn</code> can be a <a href="spring/declarative_http_clients.html#retrying-by-the-decoded-error"><code>RetryOn</code></a> here too.</li>
+<li><strong><code>@Idempotent(false)</code> always means once.</strong> Mark a POST with it when its body can be read only once, as a client can open the body before it connects.</li>
 </ul>
 <hr />
 <h2 id="resilience-with-vtaskpath"><a class="header" href="#resilience-with-vtaskpath">Resilience with <code>VTaskPath</code></a></h2>
@@ -125894,6 +125942,7 @@ spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.server.res
 <li><strong>A <code>ResponseErrorDecodeException</code> keeps its status through serialisation</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1725">#1725</a>). Its <code>status()</code> came back null from a serialised copy. It now retains its original value.</li>
 <li><strong>A generated HTTP client can retry only the calls that are safe to repeat</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1720">#1720</a>). <code>HkjHttpClients.withRetry(client, retryOn, policy)</code> gives a copy that repeats a GET, PUT or DELETE after a transport failure or a 503, say, and sends a POST once. <code>@Idempotent</code> corrects a method whose HTTP method misleads. See <a href="release-history/../spring/declarative_http_clients.html#retrying-what-is-safe-to-repeat">Retrying What Is Safe to Repeat</a>.</li>
 <li><strong>A retrying HTTP client can choose what to repeat by the decoded error</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1772">#1772</a>). <code>RetryOn.error(PaymentError.class, PaymentError::isTransient)</code>, given to <code>withRetry</code> in place of the status rule, repeats a 429 the service calls transient and not a 503 it calls final. <code>otherwise</code> covers a body that does not decode. See <a href="release-history/../spring/declarative_http_clients.html#retrying-by-the-decoded-error">Retrying by the Decoded Error</a>.</li>
+<li><strong>A retrying HTTP client can repeat a POST whose request never left</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1773">#1773</a>). Give <code>withRetry</code> an <code>unsentPolicy</code> to repeat one after a refused connection, say, and never after a read timeout. Turn off redirects first. See <a href="release-history/../spring/declarative_http_clients.html#repeating-a-call-never-sent">Repeating a POST That Was Never Sent</a>.</li>
 <li><strong>An <code>@HkjHttpClient</code> client copies an annotation's infinite or <code>NaN</code> value</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/2173">#2173</a>). <code>Double.POSITIVE_INFINITY</code> on a method or parameter annotation was written as <code>Infinity</code>, and the generated client did not compile.</li>
 <li><strong>A cancelled HTTP client call stays cancelled</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1904">#1904</a>, <a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1927">#1927</a>). A generated client's <code>VTaskPath</code> method now fails with an <code>InterruptedException</code> when its call fails with the interrupt status set, or with an exception that reports an interrupt. The recoveries let it through, and its cause is the client's exception. A timeout stays a failure. See <a href="release-history/../spring/declarative_http_clients.html#choosing-a-return-type">Declarative HTTP Clients</a>.</li>
 <li><strong>An HTTP client decodes an error into the variant whose <code>@ErrorStatus</code> declares its status</strong> (<a href="https://github.com/higher-kinded-j/higher-kinded-j/issues/1661">#1661</a>). A sealed error type shared with the server no longer needs each status again in an <code>@OnStatus</code>. An <code>@OnStatus</code> or a configured mapping still wins, and a status two variants declare decodes as before. See <a href="release-history/../spring/declarative_http_clients.html#status-picks-the-variant">When the status picks the variant</a>.</li>
